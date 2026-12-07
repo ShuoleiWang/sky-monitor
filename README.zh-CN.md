@@ -11,15 +11,15 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ShuoleiWang/sky-monitor/actions/workflows/ci.yml"><img src="https://github.com/ShuoleiWang/sky-monitor/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/ShuoleiWang/sky-monitor/actions/workflows/ci.yml"><img src="https://github.com/ShuoleiWang/sky-monitor/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <a href="https://github.com/ShuoleiWang/sky-monitor/releases"><img src="https://img.shields.io/github/v/release/ShuoleiWang/sky-monitor?include_prereleases&sort=semver" alt="Release"></a>
-  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-informational" alt="Windows, macOS, Linux">
+  <img src="https://img.shields.io/badge/platform-Windows-informational" alt="Windows">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT 许可证"></a>
   <br>
   <a href="README.md">English</a>
 </p>
 
-![晴夜的状态页（合成的星空和虚构的预报）](docs/images/status-page-zh.jpg)
+![晴夜的状态页（合成的星空）](docs/images/status-page-zh.jpg)
 
 ## 它能做什么
 
@@ -39,12 +39,16 @@
 第一次启动时，Sky Monitor 会在浏览器里打开 **设置**：
 
 1. **天文台：** 名字和坐标（`26.70` 或 `26°42′N` 都可以）。
-2. **相机：** 粘贴相机地址——大多数监控相机是这样的 RTSP 地址：`rtsp://用户名:密码@192.168.1.64:554/Streaming/Channels/101`——然后点 *看一眼相机*。在画面上框出天空的部分，再把时间水印和屋檐框掉。
+2. **相机：** 粘贴相机地址——大多数监控相机是这样的 RTSP 地址：`rtsp://用户名:密码@192.168.1.64:554/Streaming/Channels/101`——然后点 *试拍一张*。在画面上框出天空的部分，再把时间水印和屋檐框掉。
 3. **提醒：** 用微信扫码开通微信推送，或者填一个邮箱。
 
-保存后，它从黄昏开始监测。托盘图标绿色表示可以开顶，红色表示不要开顶，白天是灰色；右键菜单可以打开状态页和设置。
+<p align="center">
+  <img src="docs/images/settings-zh.jpg" width="640" alt="设置：在相机画面上框出天空、框掉时间水印（合成的星空）">
+</p>
 
-**macOS、Linux 或从源码安装**（Python 3.11 或更高版本）：
+保存后，它从黄昏开始监测。托盘图标绿色表示可以开顶，红色表示不要开顶；白天、刚启动、已标记开顶和程序停止时是灰色。右键菜单可以打开状态页和设置。
+
+**从源码安装**（Python 3.11 或更高版本）：
 
 ```bash
 python -m pip install "sky-monitor[ffmpeg,tray] @ git+https://github.com/ShuoleiWang/sky-monitor"
@@ -59,10 +63,10 @@ Sky Monitor 在 `127.0.0.1:11112` 上提供设备。在 N.I.N.A. 的设备页里
 
 ## 怎样判断
 
-一次查看是一段很短的采集，分前后两半各自叠加。星点要满足：前后两半里都找得到；下一次查看时，在天空转动把它带到的位置上再次找到；不固定在画面上某一处（热像素、灯、时间水印会被学习并忽略）。画面里的天空被分成格子，每格大约五颗星，有星格子所占的比例就是*覆盖率*。
+一次查看是一段很短的采集，分前后两半各自叠加。星点要满足：前后两半里都找得到；下一次查看时，在天空转动把它带到的位置上再次找到；不固定在画面上某一处（热像素、灯、时间水印会被学习并忽略）。画面里的天空被分成格子，每格大约五颗星，有星格子所占的比例就是*覆盖率*。一次查看的*天空质量*取三者中最低的：覆盖率、星数与最低星数之比、透明度（星数与晴夜之比，见下）。
 
-- 十分钟里平均覆盖率达到 70%、且没有一次低于 40%，就可以开顶（`cloud_tolerance` 宽松为 55%，严格为 85%）。连续两次多云、两分钟没有任何画面、半小时没有一次晴、天亮、电脑时钟跳变，都会关顶。
-- 每台相机会学习：晴朗的暗夜里，每一刻钟恒星时能看到多少颗星。一次查看低于这个数的 65%（已考虑暮光和月光）就是薄云：不开顶，拍摄暂停。
+- 十分钟里天空质量平均达到 70%、且没有一次低于 40%，就可以开顶（`cloud_tolerance` 宽松为 55%，严格为 85%）。连续两次多云、两分钟拿不到能用的画面、半小时没有一次晴、天亮、电脑时钟跳变，都会关顶。
+- 每台相机从其他晴朗的暗夜（至少两晚，今晚不算）学习每一刻钟恒星时能看到多少颗星。一次查看低于这个数的 65%（已考虑暮光和月光；宽松为 55%，严格为 75%）就是薄云：不开顶，拍摄暂停。
 - 拍摄还要求当前这次查看是晴的、太阳低于 −12°；明亮的月亮会降低晴空必须看到的星数。
 
 完整说明和每个数字见 [docs/how-it-works.zh-CN.md](docs/how-it-works.zh-CN.md)。

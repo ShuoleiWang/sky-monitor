@@ -11,15 +11,15 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ShuoleiWang/sky-monitor/actions/workflows/ci.yml"><img src="https://github.com/ShuoleiWang/sky-monitor/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/ShuoleiWang/sky-monitor/actions/workflows/ci.yml"><img src="https://github.com/ShuoleiWang/sky-monitor/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <a href="https://github.com/ShuoleiWang/sky-monitor/releases"><img src="https://img.shields.io/github/v/release/ShuoleiWang/sky-monitor?include_prereleases&sort=semver" alt="Release"></a>
-  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-informational" alt="Windows, macOS, Linux">
+  <img src="https://img.shields.io/badge/platform-Windows-informational" alt="Windows">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT licence"></a>
   <br>
   <a href="README.zh-CN.md">中文说明</a>
 </p>
 
-![The status page on a clear night (a synthetic sky and an invented forecast)](docs/images/status-page-en.jpg)
+![The status page on a clear night (a synthetic sky)](docs/images/status-page-en.jpg)
 
 ## What it does
 
@@ -57,10 +57,15 @@ On its first start Sky Monitor opens **Settings** in your browser:
    edges.
 3. **Reminders:** scan a QR code for WeChat push, or enter a mail account.
 
-Save, and it watches from dusk. The tray icon is green while the roof may open, red while
-it should stay closed and grey by day; its menu opens the status page and Settings.
+<p align="center">
+  <img src="docs/images/settings-en.jpg" width="640" alt="Settings: a camera's picture with the sky outlined and its timestamp boxed out (a synthetic sky)">
+</p>
 
-**macOS, Linux or from source** (Python 3.11 or later):
+Save, and it watches from dusk. The tray icon is green while the roof may open and red
+while it should stay closed; it is grey by day, while starting, after *Roof opened* and when
+stopped. Its menu opens the status page and Settings.
+
+**From source** (Python 3.11 or later):
 
 ```bash
 python -m pip install "sky-monitor[ffmpeg,tray] @ git+https://github.com/ShuoleiWang/sky-monitor"
@@ -85,14 +90,17 @@ One look is a short capture, stacked in two halves. A star is a compact source f
 both halves, found again at the next look where the sky carried it, and not fixed in the
 frame (hot pixels, lamps and timestamps are learned and ignored). The picture's sky is cut
 into cells of about five stars each, and the share of cells with stars is the *coverage*.
+A look's *sky quality* is the lowest of its coverage, its stars against the minimum, and
+its transparency (its stars against a clear night's, below).
 
-- The roof may open once the coverage has averaged 70 % over ten minutes with no look below
-  40 % (`cloud_tolerance` lenient 55 %, strict 85 %). It closes after two cloudy looks, two
-  minutes without any picture, half an hour without a clear look, in daylight, or when the
-  computer's clock jumps.
-- Each camera learns how many stars a clear, dark night shows at each quarter hour of
-  sidereal time. A look below 65 % of that (twilight and moonlight allowed for) is thin
-  cloud: the roof stays closed and imaging pauses.
+- The roof may open once the sky quality has averaged 70 % over ten minutes with no look
+  below 40 % (`cloud_tolerance` lenient 55 %, strict 85 %). It closes after two cloudy looks,
+  two minutes without a usable picture, half an hour without a clear look, in daylight, or
+  when the computer's clock jumps.
+- Each camera learns from its other clear, dark nights (two at least; tonight never counts)
+  how many stars it shows at each quarter hour of sidereal time. A look below 65 % of that
+  (twilight and moonlight allowed for; lenient 55 %, strict 75 %) is thin cloud: the roof
+  stays closed and imaging pauses.
 - Imaging also needs a clear look now and the Sun below −12°; a bright Moon lowers the
   stars a clear sky must show.
 
