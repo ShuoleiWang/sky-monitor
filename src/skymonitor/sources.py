@@ -316,6 +316,8 @@ class SnapshotSource:
             context.check_hostname = False
             context.verify_mode = ssl.CERT_NONE
         self._opener = urllib.request.build_opener(
+            # Cameras are on the local network: never through a proxy.
+            urllib.request.ProxyHandler({}),
             urllib.request.HTTPBasicAuthHandler(manager),
             urllib.request.HTTPDigestAuthHandler(manager),
             urllib.request.HTTPSHandler(context=context),

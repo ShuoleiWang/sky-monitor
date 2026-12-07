@@ -22,6 +22,8 @@ from pathlib import Path
 from typing import Protocol
 
 _LOG = logging.getLogger(__name__)
+# After a round in which no source answered, ask again after this long.
+RETRY_SECONDS = 600.0
 
 # The quantities a source may give for one hour; all optional, all in plain units.
 _FIELDS = (
@@ -347,10 +349,14 @@ class ForecastService:
         except (OSError, ValueError, KeyError, TypeError):
             pass
 
-    def refresh(self) -> None:
-        """Ask every source once; a source that fails keeps its last answer and shows its error."""
+    def refresh(self) -> bool:
+        """Ask every source once; a source that fails keeps its last answer and shows its error.
+
+        Returns whether any source answered.
+        """
 
         now = self._clock()
+        answered = False
         for provider in self._providers:
             try:
                 forecasts = provider.fetch(self._latitude, self._longitude)
@@ -364,6 +370,7 @@ class ForecastService:
                     self._errors[provider.name] = f"{type(error).__name__}: {error}"
                 _LOG.exception("forecast %s failed", provider.name)
                 continue
+            answered = True
             with self._lock:
                 self._errors.pop(provider.name, None)
                 for forecast in forecasts:
@@ -377,6 +384,7 @@ class ForecastService:
             _write_atomic(self._directory / "latest.json", json.dumps(payload, ensure_ascii=False))
         except OSError as error:
             _LOG.warning("forecast: cannot write latest.json: %s", error)
+        return answered
 
     def _record(self, forecasts: Sequence[Forecast], now: datetime) -> None:
         path = self._directory / "snapshots" / f"{now.astimezone(UTC).date().isoformat()}.jsonl"
@@ -505,14 +513,18 @@ class ForecastService:
             return
 
         def loop() -> None:
+            # Ask at once after a start, then every refresh interval; ten minutes after a round
+            # in which no source answered.
+            attempted: datetime | None = None
+            answered = True
             while not self._stop.is_set():
-                due = (
-                    self._refreshed_at is None or (self._clock() - self._refreshed_at).total_seconds() >= self._refresh
-                )
-                if due:
+                interval = self._refresh if answered else min(self._refresh, RETRY_SECONDS)
+                if attempted is None or (self._clock() - attempted).total_seconds() >= interval:
+                    attempted = self._clock()
                     try:
-                        self.refresh()
+                        answered = self.refresh()
                     except Exception:
+                        answered = False
                         _LOG.exception("forecast refresh failed")
                 self._stop.wait(30.0)
 

@@ -40,7 +40,26 @@ First version: sky cameras decide whether the roof may open.
   minutes), and the safety devices stay for the observatory computer. While
   N.I.N.A. or other software reads the safety devices, *Roof opened* only ends
   the mail, so that the devices never turn unsafe because of the mark.
-- Checked by 171 tests on synthetic skies and recorded forecast answers, a
+- WeChat push: the same reminders through WxPusher's simple push (a token from
+  scanning a QR code with WeChat, set on the observatory computer's page
+  without a restart) or Server酱; the reminder timing moved to `[reminders]`
+  for every channel, and `[email]`'s old settings still apply.
+- Thin cloud: each camera learns from its own looks how many stars a clear,
+  dark night shows at every quarter hour of sidereal time; a look that shows
+  fewer than 65 % of them (twilight and moonlight allowed for) reads
+  `THIN_CLOUD` and keeps the roof closed. The camera pictures come before the
+  forecast on the page. Requests that cannot reach a dead system proxy (left
+  behind by VPN tools on Windows) are retried directly.
+- Seeing log: every new light frame in the imaging program's folder (N.I.N.A.'s
+  by default) is measured once in a low-priority process. Its stars are fitted
+  with an elliptical Moffat profile; the minor axis, minus the telescope's own
+  blur, gives the seeing at the zenith and 500 nm, plus a DIMM-equivalent value.
+  A night's seeing is the median over clear, steady frames of the chosen
+  filters. It is shown on the page with the last 30 nights and in
+  `status.json`, kept in `seeing/frames.jsonl`, and printed or backfilled by
+  `sky-monitor seeing`. On recorded frames the fits agree with a
+  PixInsight-equivalent measurement within 1–2 % per frame.
+- Checked by 207 tests on synthetic skies and recorded forecast answers, a
   rehearsal on a simulated live H.264 stream, and one real installation on
   Windows 11: its first, overcast night read cloudy throughout, as the
   pictures showed, and on its second, partly cloudy night it allowed the roof

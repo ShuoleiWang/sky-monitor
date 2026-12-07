@@ -21,6 +21,8 @@ from . import __version__
 from .alpaca import is_loopback
 from .config import CONTROL_CODE, ConfigError, set_setting
 from .mail import EmailError
+from .push import SERVICES as PUSH_SERVICES
+from .push import PushError
 
 if TYPE_CHECKING:
     from .service import Monitor
@@ -35,6 +37,9 @@ _TEXTS = {
         "title": "Sky Monitor",
         "state": {"IMAGING": "May open and image", "OPEN": "May open", "CLOSED": "Keep closed", "IDLE": "Standing by"},
         "coverage": "sky with stars",
+        "clearness": "clear sky",
+        "depth": "{t}% of a clear night's stars",
+        "thin": "Thin cloud",
         "cloud": "about {cloud}% cloud",
         "noMeasure": "no measurement",
         "sun": "Sun",
@@ -51,7 +56,7 @@ _TEXTS = {
         "opened": "Roof opened",
         "read": "Read",
         "cancel": "Cancel 'roof opened'",
-        "testMail": "Send a test mail",
+        "testMail": "Send a test reminder",
         "tonight": "Tonight",
         "openedSince": "roof marked open at {time}",
         "readDone": "reminder read",
@@ -65,6 +70,17 @@ _TEXTS = {
         "hours": "last {hours} h",
         "safeBand": "roof may open",
         "lastMail": "Last mail",
+        "lastPush": "Last WeChat push",
+        "noticeOk": "Test reminder sent.",
+        "pushRow": "WeChat push: {state}",
+        "pushOn": "on ({service})",
+        "pushOff": "off",
+        "setPush": "Set up WeChat push",
+        "pushTitle": "WeChat push token",
+        "pushNote": "Scan the QR code under 极简推送 SPT at wxpusher.zjiecode.com/docs with WeChat and paste the token that starts with SPT_. Empty turns push off.",
+        "pushSaved": "Saved. A test push is on its way to WeChat.",
+        "pushOffSaved": "WeChat push is off.",
+        "pushFailed": "Push not delivered: ",
         "mailOk": "Mail sent.",
         "mailFailed": "Mail failed: ",
         "sending": "Sending…",
@@ -94,6 +110,17 @@ _TEXTS = {
         "fcWind": "Wind",
         "fcHumidity": "Humidity",
         "fcSeeing": "Seeing / transp.",
+        "seTitle": "Seeing",
+        "seTonight": "Tonight",
+        "sePrevious": "Last night",
+        "seFrames": "{used} of {n} frames count",
+        "seDimm": "DIMM-equivalent {v}″",
+        "seRange": "10–90 %: {lo}–{hi}″",
+        "seLast": "Latest frame {time} · {filter} · {v}″",
+        "seLastError": "Latest frame {time}: not measured ({error})",
+        "seEmpty": "No light frame measured tonight yet.",
+        "seNights": "Nightly median, 10–90 % range",
+        "seNote": "From the narrow axis of the stars in your light frames, minus the telescope's own blur, at the zenith and 500 nm. Tube currents and a mirror warmer than the air are part of it: this is the seeing at your telescope, an upper bound on the air's.",
         "fcLow": "low cloud",
         "fcMid": "mid cloud",
         "fcHigh": "high cloud",
@@ -110,6 +137,7 @@ _TEXTS = {
         "fcHit": "clear/cloudy right {hit}%",
         "fcNotScored": "not scored yet",
         "fcFetched": "fetched {time}",
+        "fcStale": "out of date",
         "fcEmpty": "No forecast for tonight yet.",
         "fcRainChip": "Forecast",
         "fcRainWithin": "rain within {hours} h",
@@ -118,6 +146,9 @@ _TEXTS = {
         "title": "Sky Monitor",
         "state": {"IMAGING": "可以开顶，可以拍摄", "OPEN": "可以开顶", "CLOSED": "暂不开顶", "IDLE": "待命"},
         "coverage": "有星天区",
+        "clearness": "晴空",
+        "depth": "星数为晴夜的 {t}%",
+        "thin": "薄云",
         "cloud": "云量约 {cloud}%",
         "noMeasure": "暂无测量",
         "sun": "太阳",
@@ -134,7 +165,7 @@ _TEXTS = {
         "opened": "已开顶",
         "read": "已读",
         "cancel": "取消已开顶",
-        "testMail": "发送测试邮件",
+        "testMail": "发送测试提醒",
         "tonight": "今晚",
         "openedSince": "已于 {time} 标记开顶",
         "readDone": "提醒已读",
@@ -148,6 +179,17 @@ _TEXTS = {
         "hours": "最近 {hours} 小时",
         "safeBand": "可开顶时段",
         "lastMail": "最近邮件",
+        "lastPush": "最近微信推送",
+        "noticeOk": "测试提醒已发出。",
+        "pushRow": "微信推送：{state}",
+        "pushOn": "已开启（{service}）",
+        "pushOff": "未开启",
+        "setPush": "设置微信推送",
+        "pushTitle": "微信推送令牌",
+        "pushNote": "用微信扫 wxpusher.zjiecode.com/docs 里“极简推送 SPT”的二维码，把以 SPT_ 开头的令牌粘贴到这里；留空则关闭推送。",
+        "pushSaved": "已保存，测试推送已发出，请看微信。",
+        "pushOffSaved": "微信推送已关闭。",
+        "pushFailed": "推送没有发出：",
         "mailOk": "邮件已发送。",
         "mailFailed": "发送失败：",
         "sending": "发送中…",
@@ -177,6 +219,17 @@ _TEXTS = {
         "fcWind": "风速",
         "fcHumidity": "湿度",
         "fcSeeing": "视宁度/透明度",
+        "seTitle": "视宁度",
+        "seTonight": "今晚",
+        "sePrevious": "昨晚",
+        "seFrames": "{n} 张中 {used} 张计入",
+        "seDimm": "DIMM 口径 {v}″",
+        "seRange": "10–90%：{lo}–{hi}″",
+        "seLast": "最近一张 {time} · {filter} · {v}″",
+        "seLastError": "最近一张 {time}：没测出（{error}）",
+        "seEmpty": "今晚还没有测到 light。",
+        "seNights": "每晚中位数，10–90% 范围",
+        "seNote": "取自你拍的 light 里星点的短轴，扣掉望远镜自身的模糊，换算到天顶、500 nm。镜筒热流、主镜比空气热也算在内：这是你这台望远镜处的视宁度，是大气视宁度的上限。",
         "fcLow": "低云",
         "fcMid": "中云",
         "fcHigh": "高云",
@@ -193,6 +246,7 @@ _TEXTS = {
         "fcHit": "晴/云命中 {hit}%",
         "fcNotScored": "尚未评分",
         "fcFetched": "取于 {time}",
+        "fcStale": "已过期",
         "fcEmpty": "暂无今夜的预报。",
         "fcRainChip": "预报",
         "fcRainWithin": "{hours} 小时内有雨",
@@ -223,6 +277,7 @@ _PAGE = r"""<!doctype html>
   }
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
+  .stale { color: var(--orange); }
   html { -webkit-text-size-adjust: 100%; }
   body {
     margin: 0; background: var(--bg); color: var(--text);
@@ -288,6 +343,15 @@ _PAGE = r"""<!doctype html>
   .camera .facts { padding: 12px 16px 14px; }
   .camera .name { font-weight: 600; }
   .camera .numbers { color: var(--muted); font-size: 13px; margin-top: 3px; }
+  .seeing { padding: 18px 22px 14px; }
+  .se-row { display: flex; gap: 28px; align-items: center; flex-wrap: wrap; }
+  .se-now { font-size: 44px; font-weight: 600; letter-spacing: -0.02em; line-height: 1; }
+  .se-now small { font-size: 22px; margin-left: 2px; color: var(--muted); }
+  .se-now .what { font-size: 13px; font-weight: 400; color: var(--muted); margin-top: 6px; letter-spacing: 0; }
+  .se-facts { color: var(--muted); font-size: 13px; line-height: 1.6; }
+  .se-facts b { color: var(--text, inherit); font-weight: 600; }
+  #seChart { width: 100%; height: 120px; display: block; margin-top: 12px; }
+  .se-note { margin-top: 8px; }
   .chart { padding: 18px 22px 12px; }
   .chart svg { width: 100%; height: 150px; display: block; }
   .chart .axis { fill: var(--muted); font-size: 11px; }
@@ -383,8 +447,12 @@ _PAGE = r"""<!doctype html>
       <div class="tonight" id="tonight"></div>
       <div class="note" id="mailResult"></div>
       <div class="sharing" id="sharing" hidden><span id="sharingText"></span><button class="plain" id="setCode"></button></div>
+      <div class="sharing" id="pushing" hidden><span id="pushText"></span><button class="plain" id="setPush"></button></div>
     </div>
   </section>
+
+  <h2 id="camerasTitle"></h2>
+  <div class="cameras" id="cameras"></div>
 
   <div id="forecastBlock" hidden>
     <h2 id="forecastTitle"></h2>
@@ -397,8 +465,18 @@ _PAGE = r"""<!doctype html>
     </section>
   </div>
 
-  <h2 id="camerasTitle"></h2>
-  <div class="cameras" id="cameras"></div>
+  <div id="seeingBlock" hidden>
+    <h2 id="seeingTitle"></h2>
+    <section class="card seeing">
+      <div class="se-row">
+        <div class="se-now"><span id="seNow">–</span><small>″</small><div class="what" id="seWhen"></div></div>
+        <div class="se-facts" id="seFacts"></div>
+      </div>
+      <svg id="seChart" viewBox="0 0 1000 120" preserveAspectRatio="none"></svg>
+      <div class="legend" id="seLegend"></div>
+      <div class="note se-note" id="seNote"></div>
+    </section>
+  </div>
 
   <h2 id="nightTitle"></h2>
   <section class="card chart">
@@ -466,7 +544,12 @@ function render(data) {
   arc.style.strokeDashoffset = CIRCUMFERENCE * (1 - (coverage === null ? 0 : coverage));
   arc.style.stroke = coverage === null ? "var(--gray)" : (coverage >= (status.openCoverage || 0.7) ? "var(--green)" : (coverage >= 0.4 ? "var(--orange)" : "var(--red)"));
   setText("pct", coverage === null ? "–" : Math.round(coverage * 100));
-  setText("what", coverage === null ? T.noMeasure : T.coverage + "\n" + T.cloud.replace("{cloud}", Math.round((1 - coverage) * 100)));
+  // The gauge shows the worse of where stars are and how many of a clear night's stars show.
+  const depths = ((status && status.cameras) || []).map((c) => c.transparency).filter((v) => v !== null && v !== undefined);
+  const depth = depths.length ? Math.min(...depths) : null;
+  setText("what", coverage === null ? T.noMeasure : depth === null
+    ? T.coverage + "\n" + T.cloud.replace("{cloud}", Math.round((1 - coverage) * 100))
+    : T.clearness + "\n" + T.depth.replace("{t}", Math.round(depth * 100)));
 
   const chips = byId("chips");
   chips.innerHTML = "";
@@ -482,6 +565,7 @@ function render(data) {
     chips.append(rain);
   }
   renderForecast(forecast || null);
+  renderSeeing(status ? status.seeing : null);
 
   byId("open").textContent = T.opened;
   byId("read").textContent = T.read;
@@ -490,7 +574,11 @@ function render(data) {
   byId("open").disabled = !!night.roofOpened;
   byId("read").disabled = !!night.roofOpened || !night.notifiedAt || !!night.acknowledged;
   byId("cancel").disabled = !night.roofOpened;
-  byId("mail").disabled = !INFO.emailEnabled;
+  const notices = data.notices || {mail: INFO.emailEnabled, push: false, pushService: null};
+  byId("mail").disabled = !(notices.mail || notices.push);
+  byId("pushing").hidden = !viewer.local;
+  setText("pushText", T.pushRow.replace("{state}", notices.push ? T.pushOn.replace("{service}", notices.pushService) : T.pushOff));
+  setText("setPush", T.setPush);
   const remoteLocked = !viewer.local && !viewer.codeSet;
   for (const id of ["open", "read", "cancel", "mail"]) {
     if (remoteLocked) byId(id).disabled = true;
@@ -524,7 +612,8 @@ function render(data) {
     picture.onerror = () => { picture.style.display = "none"; };
     const badge = document.createElement("span");
     badge.className = "badge " + camera.verdict;
-    badge.textContent = (T.verdict[camera.verdict] || camera.verdict) + (camera.reason && camera.verdict === "UNKNOWN" ? " · " + camera.reason : "");
+    badge.textContent = camera.reason === "THIN_CLOUD" ? T.thin
+      : (T.verdict[camera.verdict] || camera.verdict) + (camera.reason && camera.verdict === "UNKNOWN" ? " · " + camera.reason : "");
     shot.append(picture, badge);
     const facts = document.createElement("div");
     facts.className = "facts";
@@ -534,8 +623,11 @@ function render(data) {
     const numbers = document.createElement("div");
     numbers.className = "numbers";
     if (camera.coverage !== null && camera.coverage !== undefined) {
-      numbers.textContent = T.coverage + " " + Math.round(camera.coverage * 100) + "% · " + camera.starCount + " " + T.stars
-        + " (" + T.needed + " " + camera.requiredStars + ") · " + T.fixed + " " + camera.fixedSources;
+      numbers.textContent = T.coverage + " " + Math.round(camera.coverage * 100) + "% · "
+        + (camera.transparency !== null && camera.transparency !== undefined
+          ? T.depth.replace("{t}", Math.round(camera.transparency * 100)) + " (" + camera.starCount + "/" + camera.expectedStars + ")"
+          : camera.starCount + " " + T.stars + " (" + T.needed + " " + camera.requiredStars + ")")
+        + " · " + T.fixed + " " + camera.fixedSources;
     } else {
       numbers.textContent = camera.detail || camera.reason || "";
     }
@@ -547,6 +639,8 @@ function render(data) {
   const rows = [];
   const mail = data.lastEmail;
   if (mail) rows.push([T.lastMail, new Date(mail.at).toLocaleString() + " · " + mail.subject + (mail.ok ? "" : " · " + T.mailFailed + mail.error)]);
+  const push = data.lastPush;
+  if (push) rows.push([T.lastPush, new Date(push.at).toLocaleString() + " · " + push.subject + (push.ok ? "" : " · " + T.pushFailed + push.error)]);
   const table = byId("facts");
   table.innerHTML = "";
   for (const [key, value] of rows) {
@@ -608,6 +702,53 @@ function sourceLine(night, gap, key, colour) {
   });
   return d ? `<path d="${d}" fill="none" stroke="${colour}" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke" opacity="0.9"/>` : "";
 }
+function renderSeeing(seeing) {
+  const block = byId("seeingBlock");
+  if (!seeing) { block.hidden = true; return; }
+  block.hidden = false;
+  setText("seeingTitle", T.seTitle);
+  const shown = seeing.tonight && seeing.tonight.used ? seeing.tonight : seeing.previous;
+  setText("seNow", shown && known(shown.median) ? shown.median.toFixed(2) : "–");
+  setText("seWhen", shown ? (shown === seeing.tonight ? T.seTonight : T.sePrevious) : "");
+  const facts = [];
+  if (shown && known(shown.median)) {
+    facts.push(esc(T.seFrames.replace("{used}", shown.used).replace("{n}", shown.frames)));
+    facts.push(esc(T.seRange.replace("{lo}", shown.p10.toFixed(2)).replace("{hi}", shown.p90.toFixed(2))) + " · " + esc(T.seDimm.replace("{v}", shown.dimm.toFixed(2))));
+  } else {
+    facts.push(esc(T.seEmpty));
+  }
+  const last = seeing.last;
+  if (last && last.at) {
+    facts.push(last.error
+      ? esc(T.seLastError.replace("{time}", clockTime(last.at)).replace("{error}", last.error))
+      : esc(T.seLast.replace("{time}", clockTime(last.at)).replace("{filter}", last.filter || "–").replace("{v}", known(last.seeing) ? last.seeing.toFixed(2) : "–")));
+  }
+  byId("seFacts").innerHTML = facts.join("<br>");
+  setText("seNote", T.seNote);
+}
+function renderSeeingNights(nights) {
+  const svg = byId("seChart");
+  const used = (nights || []).filter((n) => known(n.median));
+  if (!used.length) { svg.innerHTML = ""; setText("seLegend", ""); return; }
+  const top = Math.max(3, ...used.map((n) => n.p90 || n.median)) * 1.08;
+  const width = 1000, height = 120, base = 100, step = width / Math.max(used.length, 8);
+  const y = (v) => base - (v / top) * (base - 6);
+  let html = [1, 2, 3].filter((v) => v < top).map((v) => `<line x1="0" x2="${width}" y1="${y(v)}" y2="${y(v)}" stroke="var(--line)" stroke-dasharray="4 6"/><text class="axis" x="4" y="${y(v) - 3}" font-size="11" fill="var(--muted)">${v}″</text>`).join("");
+  used.forEach((n, i) => {
+    const x = (i + 0.5) * step, w = Math.max(6, step * 0.55);
+    html += `<line x1="${x}" x2="${x}" y1="${y(n.p90)}" y2="${y(n.p10)}" stroke="var(--muted)" stroke-width="1.5"/>`;
+    html += `<rect x="${x - w / 2}" y="${y(n.median) - 3}" width="${w}" height="6" rx="3" fill="var(--blue)"><title>${esc(n.night + ": " + n.median.toFixed(2) + "″ (" + n.p10.toFixed(2) + "–" + n.p90.toFixed(2) + "″, " + n.used + ")")}</title></rect>`;
+    if (i % Math.ceil(used.length / 8) === 0) html += `<text x="${x}" y="${height - 4}" text-anchor="middle" font-size="11" fill="var(--muted)">${esc(n.night.slice(5))}</text>`;
+  });
+  svg.innerHTML = html;
+  byId("seLegend").innerHTML = `<span><i style="background: var(--blue)"></i>${esc(T.seNights)}</span>`;
+}
+async function seeingNights() {
+  try {
+    const response = await fetch("/api/seeing?nights=30", {cache: "no-store"});
+    renderSeeingNights((await response.json()).nights);
+  } catch (error) { /* the card still shows tonight without the chart */ }
+}
 function renderForecast(forecast) {
   const block = byId("forecastBlock");
   if (!forecast) { block.hidden = true; return; }
@@ -658,7 +799,11 @@ function renderForecast(forecast) {
       ? esc([T.fcMae.replace("{mae}", pct(p.skill.mae)), T.fcN.replace("{n}", p.skill.n), T.fcHit.replace("{hit}", pct(p.skill.hitRate))].join(" · "))
       : `<span class="muted">${esc(T.fcNotScored)}</span>`;
     const weight = known(p.weight) ? p.weight.toFixed(2) : `<span class="muted">–</span>`;
-    const state = [p.error ? `<span class="error">${esc(p.error)}</span>` : "", p.fetchedAt ? `<span class="muted">${esc(T.fcFetched.replace("{time}", clockTime(p.fetchedAt)))}</span>` : ""].filter(Boolean).join("<br>");
+    // A forecast older than three hours is stale: say so, and from which day it is.
+    const age = p.fetchedAt ? (Date.now() - new Date(p.fetchedAt).getTime()) / 3600000 : null;
+    const when = p.fetchedAt ? (age > 12 ? new Date(p.fetchedAt).toLocaleString([], {month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit"}) : clockTime(p.fetchedAt)) : "";
+    const fetched = p.fetchedAt ? `<span class="${age > 3 ? "stale" : "muted"}">${esc(T.fcFetched.replace("{time}", when))}${age > 3 ? " · " + esc(T.fcStale) : ""}</span>` : "";
+    const state = [p.error ? `<span class="error">${esc(p.error)}</span>` : "", fetched].filter(Boolean).join("<br>");
     rows += `<tr><td>${swatch}${esc(p.key)}</td><td>${skill}</td><td>${weight}</td><td>${state}</td></tr>`;
   }
   byId("fcProviders").innerHTML = providers.length ? rows : "";
@@ -722,9 +867,11 @@ function storedCode() { try { return sessionStorage.getItem("skyMonitorCode") ||
 function storeCode(code) {
   try { if (code) sessionStorage.setItem("skyMonitorCode", code); else sessionStorage.removeItem("skyMonitorCode"); } catch (error) { /* private mode */ }
 }
-function askCode(title, note, isError) {
+function askCode(title, note, isError, options) {
   return new Promise((resolve) => {
     const input = byId("sheetInput");
+    input.type = (options && options.type) || "password";
+    input.maxLength = (options && options.maxLength) || 32;
     setText("sheetTitle", title);
     setText("sheetNote", note || "");
     byId("sheetNote").className = isError ? "error" : "";
@@ -780,10 +927,21 @@ async function post(path, payload) {
 byId("open").onclick = () => post("/api/roof", {opened: true});
 byId("cancel").onclick = () => post("/api/roof", {opened: false});
 byId("read").onclick = () => post("/api/ack", {acknowledged: true});
+byId("setPush").onclick = async () => {
+  const token = await askCode(T.pushTitle, T.pushNote, false, {type: "text", maxLength: 200});
+  if (token === null) return;
+  setText("mailResult", T.sending);
+  const result = await send("/api/push", {token});
+  if (result) setText("mailResult", !token ? T.pushOffSaved : result.ok ? T.pushSaved : T.pushFailed + result.error);
+  refresh();
+};
 byId("mail").onclick = async () => {
   setText("mailResult", T.sending);
-  const result = await send("/api/email/test");
-  if (result) setText("mailResult", result.ok ? T.mailOk : T.mailFailed + result.error);
+  const result = await send("/api/notify/test");
+  if (result) {
+    const failures = Object.entries(result.results || {}).filter(([, error]) => error);
+    setText("mailResult", failures.length ? failures.map(([channel, error]) => (channel === "push" ? T.pushFailed : T.mailFailed) + error).join(" · ") : T.noticeOk);
+  }
 };
 byId("setCode").onclick = async () => {
   const code = await askCode(T.codeSetTitle, T.codeSetNote);
@@ -797,6 +955,8 @@ refresh();
 history();
 setInterval(refresh, 10000);
 setInterval(history, 60000);
+seeingNights();
+setInterval(seeingNights, 600000);
 </script>
 </body>
 </html>
@@ -855,6 +1015,7 @@ class ControlPanel:
 
     def _state(self, client: str) -> dict[str, object]:
         local = is_loopback(client)
+        push = self._monitor.push_settings()
         with self._lock:
             code_set = bool(self._code)
         return {
@@ -868,6 +1029,12 @@ class ControlPanel:
                 "codeSet": code_set,
                 "lanUrl": self._lan_url if local else None,
             },
+            "notices": {
+                "mail": self._monitor.email_enabled(),
+                "push": push.enabled,
+                "pushService": push.service if push.enabled else None,
+            },
+            "lastPush": self._monitor.last_push(),
         }
 
     def _authorize(self, request: BaseHTTPRequestHandler, client: str) -> tuple[int, dict[str, object]] | None:
@@ -915,6 +1082,13 @@ class ControlPanel:
                 hours = min(max(hours, 1.0), 48.0)
                 self._json(request, {"hours": hours, "points": self._monitor.history(hours)})
                 return True
+            if route == "/api/seeing":
+                try:
+                    count = int(parse_qs(split.query).get("nights", ["30"])[0])
+                except ValueError:
+                    count = 30
+                self._json(request, {"nights": self._monitor.seeing_nights(min(max(count, 1), 366))})
+                return True
             preview = _PREVIEW.match(route)
             if preview is not None:
                 try:
@@ -952,7 +1126,7 @@ class ControlPanel:
                     self._failures.clear()
                 self._json(request, self._state(client))
                 return True
-            if route in ("/api/roof", "/api/ack", "/api/email/test") and not local:
+            if route in ("/api/roof", "/api/ack", "/api/email/test", "/api/notify/test") and not local:
                 refusal = self._authorize(request, client)
                 if refusal is not None:
                     self._json(request, refusal[1], refusal[0])
@@ -969,6 +1143,37 @@ class ControlPanel:
                 else:
                     self._monitor.set_acknowledged(bool(wanted))
                 self._json(request, self._state(client))
+                return True
+            if route == "/api/push":
+                if not local:
+                    self._json(request, {"error": "local-only"}, 403)
+                    return True
+                try:
+                    payload = json.loads(body.decode("utf-8") or "{}")
+                    token = str(payload["token"]).strip()
+                    service = str(payload.get("service") or "wxpusher")
+                except (ValueError, KeyError, TypeError):
+                    self._json(request, {"error": 'expected {"token": "..."}'}, 400)
+                    return True
+                if service not in PUSH_SERVICES or len(token) > 200 or any(c.isspace() for c in token):
+                    self._json(request, {"error": "not a push token"}, 400)
+                    return True
+                try:
+                    self._monitor.set_push(token, service)
+                except (OSError, ConfigError) as error:
+                    self._json(request, {"error": str(error)}, 500)
+                    return True
+                answer: dict[str, object] = {"ok": True}
+                if token:
+                    try:
+                        self._monitor.send_test_push()
+                    except PushError as error:
+                        answer = {"ok": False, "error": str(error)}
+                self._json(request, {**answer, **self._state(client)})
+                return True
+            if route == "/api/notify/test":
+                results = self._monitor.send_test_notices()
+                self._json(request, {"ok": all(error is None for error in results.values()), "results": results})
                 return True
             if route == "/api/email/test":
                 try:

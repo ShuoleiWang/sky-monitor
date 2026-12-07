@@ -28,6 +28,8 @@ not do, and where it is going as a product and as an open-source project.
 | `sources` | Getting frames: ffmpeg streams, HTTP snapshots, files; hard time limits; password redaction; cancellation | Judge the sky |
 | `stars`, `analysis` | The science: compact sources, fixed-source learning, sky cells, coverage, a per-camera verdict | Know about roofs, mail or time of day |
 | `decision` | Policy: the wait, hysteresis, grace times, daylight, vetoes | Read cameras or files |
+| `seeing`, `fitsio` | The seeing science: star profiles of a light frame, the instrument floor, the zenith and DIMM conversions; reading FITS and XISF | Know about files beyond one frame, or the roof |
+| `seeinglog` | Watching the image folder, measuring each light frame once in a low-priority process, nightly summaries | Change the answer |
 | `forecast`, `providers/*` | Tonight's forecast from several sources, their consensus, their measured skill, the rain veto | Decide anything alone |
 | `night` | The operator's marks for tonight (roof opened, reminder read) | — |
 | `service` | The cycle: cameras → verdicts → decision → outputs; status, history, previews, archive; mail; nightly scoring | Contain science or policy |
@@ -48,10 +50,15 @@ policy modules, and nothing depends on the outputs. `synthetic` renders test ski
   `seeing`, `transparency`, `sources{key: cloud}`), `rainSoon`, `rainWindowHours`,
   `maxWindMs`, `providers[]` (`key`, `model`, `issuedAt`, `fetchedAt`, `error`, `skill`
   {`n`, `mae`, `hitRate`}, `weight`), `refreshedAt`.
+- **`seeing`** in the status: `tonight` and `previous` (`night`, `frames`, `used`, `median`,
+  `p10`, `p90`, `dimm`, `fwhm`, `first`, `last`, `filters`; arcseconds at the zenith and
+  500 nm) and `last` (the latest frame: `at`, `filter`, `seeing`, `dimm`, `fwhm`, `minor`,
+  `major`, `elongation`, `stars`, or `error`); `null` without an image folder.
 - **Files** under the data directory: `status.json`, `history/<date>.jsonl` (every look,
   without the forecast block), `preview/<camera>.jpg`, `archive/<camera>/<time>-<verdict>.png`,
   `state/<camera>.fixed.npz`, `state/night.json`, `reference.json`,
-  `forecast/latest.json`, `forecast/snapshots/<date>.jsonl`, `forecast/skill.jsonl`.
+  `forecast/latest.json`, `forecast/snapshots/<date>.jsonl`, `forecast/skill.jsonl`,
+  `seeing/frames.jsonl`.
 - **Alpaca**: two SafetyMonitor devices (0 roof, 1 imaging), ASCOM Alpaca API v1,
   discovery on UDP 32227; unsafe while no client is connected or the answer is stale.
   They serve the observatory computer only unless `[alpaca] host` names a network address.

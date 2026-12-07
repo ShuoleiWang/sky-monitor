@@ -13,11 +13,17 @@ from .analysis import AnalysisParams, SkyRegion
 from .decision import DecisionParams
 from .mail import EmailSettings
 from .providers import KNOWN as KNOWN_PROVIDERS
+from .push import SERVICES as PUSH_SERVICES
+from .push import PushSettings
 
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
 CONTROL_CODE = re.compile(r"^[A-Za-z0-9]{4,32}$")
 # Share of the sky cells with stars that counts as clear, and below which it is cloudy.
 CLOUD_TOLERANCE = {"lenient": (0.55, 0.30), "standard": (0.70, 0.40), "strict": (0.85, 0.60)}
+# The share of a clear night's stars that is clear, and below which it is cloudy.  Chosen on six
+# nights of a north-west camera against the main camera's own transparency (Oct 2026): 0.65 paused
+# 56 % of the frames that lost a quarter of their light and 11 % of the clear ones.
+THIN_CLOUD_TOLERANCE = {"lenient": (0.55, 0.30), "standard": (0.65, 0.35), "strict": (0.75, 0.40)}
 _VARIABLE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _MISSING = object()
 _KIND_NAMES = {str: "text", int: "a whole number", float: "a number", bool: "true or false", list: "a list"}
@@ -73,6 +79,16 @@ class AlpacaConfig:
 
 
 @dataclass(frozen=True)
+class ReminderPolicy:
+    """When the mail and the WeChat push remind the operator."""
+
+    # Remind when the roof may open; again when that is no longer so; repeat the first every so often.
+    on_clear: bool = True
+    on_clear_lost: bool = True
+    repeat_minutes: float = 30.0
+
+
+@dataclass(frozen=True)
 class WebConfig:
     # "local": the status page opens on this computer only; "lan": other computers on the
     # network may view it, read-only.
@@ -111,6 +127,27 @@ class OperatorConfig:
 
 
 @dataclass(frozen=True)
+class SeeingConfig:
+    """The seeing log: the imaging program's light frames, measured as they arrive."""
+
+    # The imaging program's image folder; None turns the log off.
+    images: Path | None = None
+    # Frames whose FILTER starts with one of these count for a night's seeing; empty: every filter.
+    filters: tuple[str, ...] = ("L", "R")
+    # The optics' own blur on the stars' minor axis (arcsec), removed in quadrature with
+    # diffraction and the pixels.
+    optics_arcsec: float = 0.4
+    # The turbulence outer scale used to give the DIMM-equivalent value.
+    outer_scale_m: float = 25.0
+    # A frame counts only with this many fitted stars, a coherent stretch below
+    # max_elongation (no trailing or wind) and a sky quality of at least min_sky.
+    min_stars: int = 50
+    max_elongation: float = 0.2
+    min_sky: float = 0.6
+    scan_seconds: float = 60.0
+
+
+@dataclass(frozen=True)
 class Config:
     path: Path
     language: str
@@ -129,6 +166,9 @@ class Config:
     operator: OperatorConfig = OperatorConfig()
     forecast: ForecastConfig = ForecastConfig()
     web: WebConfig = WebConfig()
+    push: PushSettings = PushSettings()
+    reminders: ReminderPolicy = ReminderPolicy()
+    seeing: SeeingConfig = SeeingConfig()
 
 
 class _Table:
@@ -206,6 +246,13 @@ def _expand(text: str, where: str) -> str:
     return _VARIABLE.sub(substitute, text)
 
 
+def _default_images() -> Path | None:
+    """N.I.N.A.'s default image folder when it exists on this computer."""
+
+    folder = Path.home() / "Documents" / "N.I.N.A"
+    return folder if folder.is_dir() else None
+
+
 def _analysis(table: _Table, base: AnalysisParams) -> AnalysisParams:
     detection = replace(
         base.detection,
@@ -218,6 +265,8 @@ def _analysis(table: _Table, base: AnalysisParams) -> AnalysisParams:
         detection=detection,
         clear_coverage=table.take("clear_coverage", float, base.clear_coverage, low=0.3, high=1.0),
         cloudy_coverage=table.take("cloudy_coverage", float, base.cloudy_coverage, low=0.1, high=0.9),
+        clear_transparency=table.take("clear_transparency", float, base.clear_transparency, low=0.2, high=1.0),
+        cloudy_transparency=table.take("cloudy_transparency", float, base.cloudy_transparency, low=0.05, high=0.9),
         min_stars=table.take("min_stars", int, base.min_stars, low=5),
         min_star_ratio=table.take("min_star_ratio", float, base.min_star_ratio, low=0.1, high=1.0),
         reference_star_count=table.take("reference_star_count", int, base.reference_star_count, low=0),
@@ -228,6 +277,12 @@ def _analysis(table: _Table, base: AnalysisParams) -> AnalysisParams:
     table.finish()
     if params.cloudy_coverage >= params.clear_coverage:
         raise ConfigError(f"{table.where}: cloudy_coverage must be below clear_coverage")
+    if (
+        params.clear_transparency is not None
+        and params.cloudy_transparency is not None
+        and params.cloudy_transparency >= params.clear_transparency
+    ):
+        raise ConfigError(f"{table.where}: cloudy_transparency must be below clear_transparency")
     # Half the window, as in the defaults: the fixed sources are known before a verdict is given.
     return replace(params, fixed_mature_minutes=params.fixed_window_minutes / 2.0)
 
@@ -295,9 +350,16 @@ def parse_config(data: dict, path: Path) -> Config:
     idle_interval = decision_table.take("idle_interval_seconds", float, 300.0, low=60.0, high=3600.0)
     tolerance = decision_table.take("cloud_tolerance", str, "standard", choices=tuple(CLOUD_TOLERANCE))
     clear_coverage, cloudy_coverage = CLOUD_TOLERANCE[tolerance]
+    clear_transparency, cloudy_transparency = THIN_CLOUD_TOLERANCE[tolerance]
     base = _analysis(
         top.table("analysis"),
-        replace(AnalysisParams(), clear_coverage=clear_coverage, cloudy_coverage=cloudy_coverage),
+        replace(
+            AnalysisParams(),
+            clear_coverage=clear_coverage,
+            cloudy_coverage=cloudy_coverage,
+            clear_transparency=clear_transparency,
+            cloudy_transparency=cloudy_transparency,
+        ),
     )
     decision = DecisionParams(
         open_after_seconds=60.0 * decision_table.take("open_after_minutes", float, 10.0, low=1.0, high=120.0),
@@ -383,6 +445,25 @@ def parse_config(data: dict, path: Path) -> Config:
     if email.enabled and (not email.host or not email.recipients):
         raise ConfigError("email: host and to are required when enabled")
 
+    push_table = top.table("push")
+    push = PushSettings(
+        enabled=push_table.take("enabled", bool, False),
+        service=push_table.take("service", str, "wxpusher", choices=PUSH_SERVICES),
+        token=_expand(push_table.take("token", str, ""), "push.token"),
+    )
+    push_table.finish()
+    if push.enabled and not push.token:
+        raise ConfigError("push: token is required when enabled")
+
+    # The reminder policy once lived in [email]; those settings still apply unless [reminders] says otherwise.
+    reminders_table = top.table("reminders")
+    reminders = ReminderPolicy(
+        on_clear=reminders_table.take("on_clear", bool, email.on_clear),
+        on_clear_lost=reminders_table.take("on_clear_lost", bool, email.on_clear_lost),
+        repeat_minutes=reminders_table.take("repeat_minutes", float, email.repeat_minutes, low=0.0, high=1440.0),
+    )
+    reminders_table.finish()
+
     operator_table = top.table("operator")
     operator = OperatorConfig(pause_when_opened=operator_table.take("pause_when_opened", bool, True))
     operator_table.finish()
@@ -411,6 +492,24 @@ def parse_config(data: dict, path: Path) -> Config:
     if forecast.enabled and site.latitude is None:
         forecast = replace(forecast, enabled=False)
 
+    seeing_table = top.table("seeing")
+    images_text = seeing_table.take("images", str, "")
+    images = (root / os.path.expanduser(images_text)).resolve() if images_text else _default_images()
+    filters = seeing_table.take("filters", list, list(SeeingConfig().filters))
+    if any(not isinstance(name, str) or not name.strip() for name in filters):
+        raise ConfigError("seeing.filters: expected a list of filter names")
+    seeing = SeeingConfig(
+        images=images if seeing_table.take("enabled", bool, True) else None,
+        filters=tuple(name.strip() for name in filters),
+        optics_arcsec=seeing_table.take("optics_arcsec", float, 0.4, low=0.0, high=3.0),
+        outer_scale_m=seeing_table.take("outer_scale_m", float, 25.0, low=5.0, high=200.0),
+        min_stars=seeing_table.take("min_stars", int, 50, low=5),
+        max_elongation=seeing_table.take("max_elongation", float, 0.2, low=0.02, high=1.0),
+        min_sky=seeing_table.take("min_sky", float, 0.6, low=0.0, high=1.0),
+        scan_seconds=seeing_table.take("scan_seconds", float, 60.0, low=10.0, high=3600.0),
+    )
+    seeing_table.finish()
+
     config = Config(
         path=path,
         language=top.take("language", str, "auto", choices=("auto", "zh", "en")),
@@ -427,13 +526,16 @@ def parse_config(data: dict, path: Path) -> Config:
         operator=operator,
         forecast=forecast,
         web=web,
+        push=push,
+        reminders=reminders,
+        seeing=seeing,
     )
     top.finish()
     return config
 
 
-def set_setting(path: Path, section: str, key: str, value: str) -> None:
-    """Write ``key = "value"`` into ``[section]`` of the settings file, keeping everything else."""
+def set_setting(path: Path, section: str, key: str, value: str | bool | int | float) -> None:
+    """Write ``key = value`` into ``[section]`` of the settings file, keeping everything else."""
 
     path = Path(path)
     text = path.read_text(encoding="utf-8")
@@ -495,7 +597,8 @@ name = "My observatory"
 # idle_interval_seconds = 300  # between looks while there is nothing to watch (daylight, roof marked open)
 # open_after_minutes = 10      # the sky must stay good this long before the roof may open
 # cloud_tolerance = "standard" # "lenient" (stars in 55 % of the sky on average), "standard" (70 %), "strict" (85 %);
-#                              # a few clouds never block the roof, a cloudy look starts the wait again
+#                              # a few clouds never block the roof, a cloudy look starts the wait again; thin cloud
+#                              # below 55 % / 65 % / 75 % of a clear night's stars keeps the roof closed
 # close_after_cycles = 2       # consecutive cloudy looks that close it again
 # partly_close_minutes = 30    # close when the sky has not been clear for this long (0 = never)
 # unknown_grace_seconds = 120  # an open roof tolerates this long without any sign of stars
@@ -586,6 +689,20 @@ url = "rtsp://USER:${SKY_CAMERA_PASSWORD}@192.168.1.64:554/Streaming/Channels/10
 # on_clear_lost = true
 # repeat_minutes = 30          # repeat the "may open" mail every so often until "read" or "roof opened" is pressed (0: once)
 
+[push]
+# Reminders straight into WeChat.  WxPusher: scan the QR code under "极简推送 SPT" at
+# https://wxpusher.zjiecode.com/docs/ with WeChat and copy the token that starts with SPT_
+# (or set it on the status page of this computer: "设置微信推送" / "Set up WeChat push").
+# enabled = true
+# service = "wxpusher"         # or "serverchan" with a Server酱 SendKey
+# token = "SPT_..."
+
+[reminders]
+# For the mail and the WeChat push alike.
+# on_clear = true              # when the roof may open
+# on_clear_lost = true         # when that is no longer so
+# repeat_minutes = 30          # repeat the first until "Read" or "Roof opened" is pressed (0: once)
+
 [operator]
 # pause_when_opened = true     # after "roof opened" is marked, stop watching for the rest of the night;
 #                              # false keeps the Alpaca devices reporting real conditions and only silences the mails
@@ -603,6 +720,16 @@ url = "rtsp://USER:${SKY_CAMERA_PASSWORD}@192.168.1.64:554/Streaming/Channels/10
 # rain_veto_hours = 0          # > 0: the roof does not open while rain is forecast within this many hours
 # rain_veto_probability = 0.5
 # coordinate_precision = 2     # decimals of the coordinates sent to the sources (2 is about a kilometre)
+
+[seeing]
+# The seeing log: each new light frame in the imaging program's folder is measured once
+# (the stars' minor-axis FWHM) and turned into the seeing at the zenith and 500 nm; the
+# page shows tonight and the last 30 nights.  Off while the folder does not exist.
+# enabled = true
+# images = ""                  # default: N.I.N.A.'s Documents/N.I.N.A
+# filters = ["L", "R"]         # frames of these filters count for a night's seeing ([] = all)
+# optics_arcsec = 0.4          # the optics' own blur on the stars' minor axis
+# min_sky = 0.6                # frames taken while the cameras saw less clear sky than this do not count
 
 [notify]
 # Run a program when the answer changes; {state}, {message} and {message_url}

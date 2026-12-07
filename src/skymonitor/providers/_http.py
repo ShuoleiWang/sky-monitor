@@ -14,6 +14,7 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta, timezone
 
 from ..forecast import ProviderError
+from ..net import urlopen
 
 TIMEOUT_SECONDS = 20.0
 _USER_AGENT = "sky-monitor"
@@ -48,7 +49,7 @@ def get_json(
     )
     deadline = time.monotonic() + timeout
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with urlopen(request, timeout=timeout) as response:
             chunks: list[bytes] = []
             size = 0
             while True:

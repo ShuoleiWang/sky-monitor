@@ -57,6 +57,20 @@ over the frame**.
    monitor's own clock jumps (the computer slept). Imaging additionally needs a
    `CLEAR` look now and the Sun below -12 degrees.
 
+   **Thin cloud.** Thin cloud and haze leave stars everywhere but dim them all,
+   so the faint ones drop out first. The camera sees the same stars at the same
+   sidereal time every night, so each camera learns, from its own looks, how
+   many stars a clear, dark night shows at every quarter hour of sidereal
+   time (the second-best night of the last 30, so that one odd night does not
+   set it). Once a quarter hour is known, a look that shows fewer than 65 % of
+   those stars (twilight and moonlight allowed for, three looks smoothed) reads
+   `THIN_CLOUD`: the roof does not open and imaging pauses; below 35 % it is
+   cloudy. `cloud_tolerance` moves these to 55 % / 30 % (lenient) or 75 % / 40 %
+   (strict). The page shows the share as "x % of a clear night's stars", and
+   the gauge shows the worse of that and the share of sky with stars. The
+   reference needs dark, moonless looks: a few nights after installation for
+   the hours seen so far, and the rest of the sidereal day fills in as the
+   season turns.
 4. **The Moon.** Moonlight hides faint stars the way thin cloud does, so a
    bright Moon high up lowers the star count a clear sky must show (by up to
    70 % at full Moon overhead, for both the default and the calibrated
@@ -171,6 +185,36 @@ while rain is forecast within that many hours (probability at least
 so the roof may open as soon as the rain leaves the forecast. The page shows a
 chip while it applies.
 
+### Seeing log
+
+Sky Monitor also measures the seeing in the observatory's own pictures. Once a
+minute it lists the imaging program's folder (`[seeing] images`, by default
+N.I.N.A.'s `Documents\N.I.N.A`); every new light frame is measured once, in a
+low-priority process, as soon as it is complete. Each frame's stars are fitted
+with an elliptical Moffat profile (beta 4, as in PixInsight's SubframeSelector).
+The stars' narrow axis, which guiding errors and astigmatism mostly leave alone,
+minus the telescope's own blur (diffraction, the pixels and `optics_arcsec`), is
+scaled to the zenith and 500 nm. The DIMM-equivalent value adds back what a von
+Kármán outer scale (`outer_scale_m`) takes off a long exposure, so that the
+number compares with site monitors'. Plate scale and aperture come from the
+frame's FITS keywords.
+
+A night's seeing is the median of its frames that count: a filter from
+`filters` (L and R by default), at least `min_stars` stars, no coherent stretch
+above `max_elongation` (trailing, wind), the sky clear by the cameras at the
+time (`min_sky`), and starlight within half of the night's best for that target
+and filter. The page shows tonight's median with its 10–90 % range and the
+latest frame, and a chart of the last 30 nights; `status.json` carries the same
+under `seeing`. `sky-monitor seeing` prints the nights; `sky-monitor seeing
+<frames or folders>` measures pictures once, and `--backfill <folders>` adds
+older nights to the log.
+
+The value includes what a telescope adds that does not shrink with better optics
+— tube currents, a mirror warmer than the air: it is the seeing at this
+telescope, an upper bound on the air's. On recorded frames the fits agree with a
+PixInsight-equivalent measurement within 1–2 % per frame. Nothing here changes
+the roof's answer.
+
 ### Mail
 
 `[email]` names the SMTP server (QQ, 163 and corporate mail: SSL on port 465
@@ -178,7 +222,21 @@ with the SMTP authorisation code as the password), the sender and the
 recipients. The first mail of a clear spell carries the camera pictures; it
 repeats every `repeat_minutes` (30) until *Read* or *Roof opened*, and a short
 mail follows when the sky stops being good enough. Passwords can be given as
-`${VARIABLE}`.
+`${VARIABLE}`. The timing (`on_clear`, `on_clear_lost`, `repeat_minutes`)
+lives under `[reminders]` and applies to the WeChat push as well.
+
+### WeChat push
+
+The same reminders can go straight into WeChat, which is quicker to set up than
+mail and quicker to notice. Scan the QR code under *极简推送 SPT* at
+[wxpusher.zjiecode.com/docs](https://wxpusher.zjiecode.com/docs/) with WeChat,
+follow WxPusher's account, and copy the token it sends, which starts with
+`SPT_`. On the observatory computer's page, press *Set up WeChat push*, paste
+the token, and a test push arrives; nothing needs a restart. The token is kept
+under `[push]` in the settings; `service = "serverchan"` with a Server酱
+SendKey works too. `sky-monitor test-push` and the page's *Send a test
+reminder* check every channel that is on. (PushPlus is not offered: since
+August 2024 it sends only for users who completed a paid identity check.)
 
 ### Cameras
 
@@ -224,6 +282,8 @@ file), and nowhere else:
 - `forecast/latest.json` (what the page shows), `forecast/snapshots/<date>.jsonl`
   (every answer of every source, about 3 MB a day with the default sources)
   and `forecast/skill.jsonl` (the nightly scores); kept for 60 days.
+- `seeing/frames.jsonl`: one line per measured light frame (time, filter,
+  FWHM, major and minor axis, stretch, stars, seeing, the sky quality then).
 - `state/`: the fixed sources of each camera; `reference.json`: calibrated
   clear-sky star counts; `sky-monitor.log`.
 - `archive/<camera>/<time>-<VERDICT>.png`, only with `archive_minutes` set:
@@ -280,7 +340,7 @@ What has been checked, and how:
   dates and sites (`tests/test_skymonitor_ephemeris.py` holds the reference
   values).
 - The analysis, decision, sources, forecast, Alpaca interface and commands are
-  covered by 171 tests, the cameras on synthetic skies
+  covered by 197 tests, the cameras on synthetic skies
   (`skymonitor/synthetic.py`): a clear sky, an
   overcast one with more hot pixels than a clear sky needs stars, cloud banks,
   frozen pictures, failing cameras, daylight, clock jumps, a monitor stopped in
@@ -306,8 +366,16 @@ What has been checked, and how:
 
 What has **not** been checked:
 
-- More nights and more cameras: the thresholds have seen one overcast and one
-  partly cloudy night on one camera. Fully dark clear skies, fog, thin high
+- Thin cloud, measured on six nights (Oct 7–12, 2026) of that camera against
+  the main camera's own frames of M31 (406 frames, each frame's stars compared
+  with the clearest frame of the same panel and filter across nights): replayed
+  through the new rule with each night's reference learned from the other
+  nights, it paused imaging for 56 % of the frames that lost a quarter of
+  their light (70 % of those that lost half) and for 11 % of the clear ones;
+  the previous rule paused 12 % and 2 %. The camera looks north-west while the
+  telescope was on M31, so part of the disagreement is two different skies.
+- More nights and more cameras: the thresholds have seen six nights on one
+  camera, none under a bright Moon. Fully dark clear skies, fog, thin high
   cloud, a bright Moon and other cameras are still to be recorded; until then
   treat the answer as advice and watch the previews.
 - The test suite on Windows (it runs on macOS), the Windows build script, the

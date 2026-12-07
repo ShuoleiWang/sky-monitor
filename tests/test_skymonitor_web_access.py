@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import io
-import json
 import time
 
 import pytest
@@ -13,7 +11,7 @@ from skymonitor.config import ConfigError, load_config, parse_config, set_settin
 from skymonitor.service import Monitor, SafetyHolder
 from skymonitor.synthetic import SkyScene
 from skymonitor.web import ControlPanel
-from skymonitor_helpers import Clock, SkySource
+from skymonitor_helpers import Clock, FakeRequest, SkySource
 
 SETTINGS = """language = "zh"
 # the site
@@ -34,37 +32,6 @@ path = "unused.png"
 directory = "data"
 """
 LOCAL, NEIGHBOUR, OTHER = "127.0.0.1", "192.168.1.31", "192.168.1.32"
-
-
-class FakeRequest:
-    """Enough of BaseHTTPRequestHandler for the server's own routing."""
-
-    def __init__(
-        self, method: str, path: str, client: str, payload: object = None, headers: dict | None = None
-    ) -> None:
-        body = b"" if payload is None else json.dumps(payload).encode("utf-8")
-        self.path = path
-        self.client_address = (client, 50000)
-        self.headers = {"Content-Length": str(len(body)), **(headers or {})}
-        self.rfile = io.BytesIO(body)
-        self.wfile = io.BytesIO()
-        self.status: int | None = None
-        self.close_connection = False
-
-    def send_response(self, code: int) -> None:
-        self.status = code
-
-    def send_header(self, name: str, value: str) -> None:
-        pass
-
-    def end_headers(self) -> None:
-        pass
-
-    def text(self) -> str:
-        return self.wfile.getvalue().decode("utf-8")
-
-    def json(self) -> dict:
-        return json.loads(self.wfile.getvalue())
 
 
 class Site:

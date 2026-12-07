@@ -24,7 +24,7 @@ import numpy as np
 from PIL import Image
 
 from .analysis import Assessment, CameraAnalyzer, Verdict, render_preview
-from .config import CameraConfig, Config
+from .config import CameraConfig, Config, set_setting
 from .decision import Decision, DecisionMachine
 from .ephemeris import SunMoon, moon_events, sun_moon
 from .forecast import ForecastService, hour_of, observed_cloud_from_history
@@ -32,6 +32,9 @@ from .mail import Attachment, EmailError, send_email
 from .messages import describe, email_text, resolve_language
 from .night import NightLog, NightState, night_of
 from .providers import build_providers
+from .push import PushError, PushSettings, send_push
+from .seeinglog import SeeingLog
+from .skyref import SkyReference, teaches, twilight_factor
 from .sources import (
     FfmpegSource,
     FileSource,
@@ -71,6 +74,42 @@ def write_text_atomic(path: Path, text: str) -> None:
     temporary = path.with_name(path.name + ".tmp")
     temporary.write_text(text, encoding="utf-8")
     _replace(temporary, path)
+
+
+def sky_quality(
+    history: Path, moment: datetime, cache: dict[str, tuple[int, list[tuple[datetime, float]]]] | None = None
+) -> float | None:
+    """From the history files: the worst of coverage and the cameras' transparency in the look
+    nearest to ``moment``, if one is within ten minutes."""
+
+    cache = {} if cache is None else cache
+    nearest: tuple[float, float] | None = None
+    for day in {(moment - timedelta(hours=12)).astimezone().date(), moment.astimezone().date()}:
+        path = history / f"{day.isoformat()}.jsonl"
+        try:
+            stamp = path.stat().st_mtime_ns
+        except OSError:
+            continue
+        cached = cache.get(path.name)
+        if cached is None or cached[0] != stamp:
+            points: list[tuple[datetime, float]] = []
+            for line in path.read_text(encoding="utf-8").splitlines():
+                try:
+                    entry = json.loads(line)
+                    at = datetime.fromisoformat(entry["updatedAt"])
+                except (ValueError, KeyError, TypeError):
+                    continue
+                values = [entry.get("coverage")] + [c.get("transparency") for c in entry.get("cameras") or []]
+                known = [float(v) for v in values if isinstance(v, (int, float)) and not isinstance(v, bool)]
+                if known:
+                    points.append((at, min(known)))
+            cached = (stamp, points)
+            cache[path.name] = cached
+        for at, quality in cached[1]:
+            gap = abs((at - moment).total_seconds())
+            if gap <= 600.0 and (nearest is None or gap < nearest[0]):
+                nearest = (gap, quality)
+    return None if nearest is None else nearest[1]
 
 
 class SafetyHolder:
@@ -138,6 +177,8 @@ class _Camera:
     analyzer: CameraAnalyzer
     freshness: Freshness
     archived_verdict: Verdict | None = None
+    # What a clear night shows this camera, by sidereal time; None without the site's longitude.
+    reference: SkyReference | None = None
 
 
 class Monitor:
@@ -149,13 +190,20 @@ class Monitor:
         clock: Callable[[], datetime] | None = None,
         holder: SafetyHolder | None = None,
         mailer: Callable[..., None] = send_email,
+        pusher: Callable[..., None] = send_push,
         panel_url: str = "",
         forecast: ForecastService | None = None,
+        seeing: SeeingLog | None = None,
     ) -> None:
         self._config = config
         self._clock = clock or (lambda: datetime.now(UTC))
         self._holder = holder or SafetyHolder()
         self._mailer = mailer
+        self._pusher = pusher
+        # Changed on the page without a restart; its own lock, since reminders go out while publishing.
+        self._push_lock = threading.Lock()
+        self._push_settings = config.push
+        self._last_push: dict[str, object] | None = None
         self._panel_url = panel_url
         self._forecast = forecast
         self._language = resolve_language(config.language)
@@ -178,7 +226,14 @@ class Monitor:
                 state_path=self._output / "state" / f"{camera.name}.fixed.npz",
                 interval_seconds=config.interval_seconds,
             )
-            self._cameras.append(_Camera(camera, source, analyzer, Freshness(camera.stale_after_seconds)))
+            reference = None
+            if config.site.longitude is not None:
+                reference = SkyReference(
+                    config.site.longitude, self._output / "state" / f"{camera.name}.reference.json"
+                )
+            self._cameras.append(
+                _Camera(camera, source, analyzer, Freshness(camera.stale_after_seconds), reference=reference)
+            )
         self._pool = ThreadPoolExecutor(max_workers=len(self._cameras), thread_name_prefix="camera")
         self._valid_seconds = max(3.0 * config.interval_seconds, config.interval_seconds + 90.0)
         self._references: dict[str, int] = {}
@@ -210,7 +265,22 @@ class Monitor:
                 )
             except OSError as error:
                 _LOG.warning("forecast is off: %s", error)
+        self._seeing = seeing
+        if self._seeing is None and config.seeing.images is not None:
+            try:
+                self._seeing = SeeingLog(
+                    config.seeing,
+                    self._output / "seeing",
+                    longitude=site.longitude,
+                    quality_at=self.sky_quality_at,
+                    clock=lambda: self._clock().timestamp(),
+                )
+            except OSError as error:
+                _LOG.warning("seeing log is off: %s", error)
+        self._quality_cache: dict[str, tuple[int, list[tuple[datetime, float]]]] = {}
         self._scored_marker = self._output / "state" / "forecast-scored.txt"
+        self._looks = 0
+        self._learn_references()
         try:
             self._scored_night: str | None = self._scored_marker.read_text(encoding="utf-8").strip() or None
         except OSError:
@@ -291,6 +361,59 @@ class Monitor:
                 )
         return points
 
+    def sky_quality_at(self, moment: datetime) -> float | None:
+        """The cameras' worst of coverage and transparency at ``moment`` (a look within ten minutes), if known."""
+
+        return sky_quality(self._output / "history", moment, self._quality_cache)
+
+    def seeing_nights(self, count: int = 30) -> list[dict[str, object]]:
+        return self._seeing.nights(count) if self._seeing is not None else []
+
+    def email_enabled(self) -> bool:
+        return self._config.email.enabled
+
+    def last_push(self) -> dict[str, object] | None:
+        with self._publish_lock:
+            return self._last_push
+
+    def push_settings(self) -> PushSettings:
+        with self._push_lock:
+            return self._push_settings
+
+    def set_push(self, token: str, service: str = "wxpusher") -> PushSettings:
+        """Keep the WeChat push token in the settings file and use it from now on; empty turns push off."""
+
+        enabled = bool(token)
+        set_setting(self._config.path, "push", "service", service)
+        set_setting(self._config.path, "push", "token", token)
+        set_setting(self._config.path, "push", "enabled", enabled)
+        settings = PushSettings(enabled=enabled, service=service, token=token)
+        with self._push_lock:
+            self._push_settings = settings
+        return settings
+
+    def send_test_push(self) -> None:
+        subject, text = email_text("testPush", {"site": self._config.site.name}, self._language, self._panel_url)
+        self._pusher(self.push_settings(), subject, text)
+
+    def send_test_notices(self) -> dict[str, str | None]:
+        """A test through every channel that is on: None where it went out, else the reason."""
+
+        results: dict[str, str | None] = {}
+        if self._config.email.enabled:
+            try:
+                self.send_test_email()
+                results["mail"] = None
+            except EmailError as error:
+                results["mail"] = str(error)
+        if self.push_settings().enabled:
+            try:
+                self.send_test_push()
+                results["push"] = None
+            except PushError as error:
+                results["push"] = str(error)
+        return results
+
     def send_test_email(self) -> None:
         subject, text = email_text("test", {"site": self._config.site.name}, self._language, self._panel_url)
         self._mailer(self._config.email, subject, text, ())
@@ -317,8 +440,15 @@ class Monitor:
             self._machine.reset()
         elif dark:
             self._load_references()
-            moon = 0.0 if ephemeris is None else ephemeris.moon_strength
-            assessments = list(self._pool.map(lambda camera: self._observe(camera, now, moon), self._cameras))
+            assessments = list(self._pool.map(lambda camera: self._observe(camera, now, ephemeris), self._cameras))
+            self._looks += 1
+            if self._looks % 10 == 0:
+                for camera in self._cameras:
+                    if camera.reference is not None:
+                        try:
+                            camera.reference.save()
+                        except OSError:
+                            pass  # learned again from the history after a restart
         else:
             assessments = [Assessment(Verdict.UNKNOWN, "DAYLIGHT") for _ in self._cameras]
         forecast_block: dict[str, object] | None = None
@@ -336,7 +466,7 @@ class Monitor:
         decision = self._machine.update(
             now,
             [a.verdict for a in assessments],
-            [a.coverage for a in assessments],
+            [a.quality for a in assessments],
             sun,
             veto=veto,
             moon_altitude_deg=None if ephemeris is None else ephemeris.moon.altitude_deg,
@@ -364,15 +494,67 @@ class Monitor:
         ]
         return dark or hours[:12]
 
-    def _observe(self, camera: _Camera, now: datetime, moon_strength: float) -> Assessment:
+    def _learn_references(self) -> None:
+        """Each camera's clear-night reference: as kept, or learned again from the history."""
+
+        cameras = [camera for camera in self._cameras if camera.reference is not None]
+        if not cameras:
+            return
+        entries: list[dict[str, object]] | None = None
+        longitude = self._config.site.longitude
+        for camera in cameras:
+            assert camera.reference is not None
+            if camera.reference.restore():
+                continue
+            if entries is None:
+                entries = []
+                for path in sorted((self._output / "history").glob("????-??-??.jsonl")):
+                    try:
+                        lines = path.read_text(encoding="utf-8").splitlines()
+                    except OSError:
+                        continue
+                    for line in lines:
+                        try:
+                            entries.append(json.loads(line))
+                        except ValueError:
+                            continue
+            taught = camera.reference.learn_from_history(
+                entries, camera.config.name, lambda when: night_of(when, longitude)
+            )
+            if taught:
+                _LOG.info(
+                    "camera %s: clear-night reference learned from %d looks over %d nights (%.1f h of sidereal time)",
+                    camera.config.name,
+                    taught,
+                    camera.reference.nights(),
+                    camera.reference.coverage_hours(),
+                )
+                try:
+                    camera.reference.save()
+                except OSError:
+                    pass
+
+    def _observe(self, camera: _Camera, now: datetime, ephemeris: SunMoon | None) -> Assessment:
+        moon_strength = 0.0 if ephemeris is None else ephemeris.moon_strength
+        sun = None if ephemeris is None else ephemeris.sun.altitude_deg
+        moon = None if ephemeris is None else ephemeris.moon.altitude_deg
         try:
             burst = camera.source.grab()
             camera.freshness.check(burst, now.timestamp())
-            return camera.analyzer.assess(
+            expected = None
+            if camera.reference is not None and (dark := camera.reference.expected(now)) is not None:
+                # Twilight and moonlight hide the faint stars a dark, moonless night shows.
+                moonlight = 1.0 - camera.config.analysis.moon_allowance * moon_strength
+                expected = dark * twilight_factor(sun) * moonlight
+            assessment = camera.analyzer.assess(
                 burst,
                 moon_strength=moon_strength,
                 reference_star_count=self._references.get(camera.config.name, 0),
+                expected_stars=expected,
             )
+            if camera.reference is not None and assessment.verdict is not Verdict.UNKNOWN and teaches(sun, moon):
+                camera.reference.add(now, night_of(now, self._config.site.longitude), assessment.star_count)
+            return assessment
         except SourceError as error:
             return Assessment(Verdict.UNKNOWN, error.code, detail=error.detail)
         except Exception as error:  # a fault in the analysis must never read as a clear sky
@@ -421,6 +603,7 @@ class Monitor:
             "night": night.to_json(),
             "paused": paused,
             "lastEmail": self.last_email(),
+            "lastPush": self.last_push(),
             "since": _iso(decision.since),
             "coverage": None if decision.coverage is None else round(decision.coverage, 3),
             "heldSeconds": round(decision.held_seconds),
@@ -450,6 +633,7 @@ class Monitor:
                 "setsAt": None if events["set"] is None else _iso(events["set"]),
             }
         status["forecast"] = forecast
+        status["seeing"] = self._seeing.status_block(now) if self._seeing is not None else None
         warm_up = max(camera.config.analysis.fixed_mature_minutes for camera in self._cameras)
         status["message"] = describe(status, self._language, warm_up)
         return status
@@ -498,7 +682,7 @@ class Monitor:
         except OSError as error:
             # Readers of status.json then see it pass its validity, which reads as unsafe.
             _LOG.error("cannot write to %s: %s", self._output.name, error)
-        self._mail(status)
+        self._remind(status)
         if self._announced is not None and state != self._announced:
             self._notify(status)
         self._announced = state
@@ -595,11 +779,13 @@ class Monitor:
             render_preview(assessment.overlay, caption).save(temporary, "JPEG", quality=85)
             _replace(temporary, target)
 
-    def _mail(self, status: Mapping[str, object]) -> None:
-        """Mail when the roof may open, and when that is no longer so; nothing once it is marked open."""
+    def _remind(self, status: Mapping[str, object]) -> None:
+        """Mail and push when the roof may open, and when that is no longer so; nothing once it is marked open."""
 
-        settings = self._config.email
-        if not settings.enabled or status.get("reason") in ("STOPPED", "MONITOR_ERROR"):
+        mail = self._config.email
+        push = self.push_settings()
+        policy = self._config.reminders
+        if not (mail.enabled or push.enabled) or status.get("reason") in ("STOPPED", "MONITOR_ERROR"):
             return
         now = self._clock()
         with self._night_lock:
@@ -607,15 +793,15 @@ class Monitor:
             if night.roof_opened:
                 return
             if status.get("safe") is True:
-                if not settings.on_clear:
+                if not policy.on_clear:
                     return
                 if night.notified_at is not None:
                     since = (now - datetime.fromisoformat(night.notified_at)).total_seconds()
-                    if night.acknowledged or settings.repeat_minutes <= 0 or since < settings.repeat_minutes * 60.0:
+                    if night.acknowledged or policy.repeat_minutes <= 0 or since < policy.repeat_minutes * 60.0:
                         return
                 self._night.set_notified(now, True)
                 kind = "clear"
-            elif night.notified_at is not None and settings.on_clear_lost:
+            elif night.notified_at is not None and policy.on_clear_lost:
                 self._night.set_notified(now, False)
                 kind = "lost"
             else:
@@ -631,22 +817,35 @@ class Monitor:
                 attachments.append(Attachment(f"{camera.config.name}.jpg", data, "image/jpeg"))
 
         def deliver() -> None:
-            record: dict[str, object] = {"at": _iso(self._clock()), "kind": kind, "subject": subject}
-            try:
-                self._mailer(settings, subject, text, attachments)
-                record["ok"] = True
-                _LOG.info("mail sent: %s", subject)
-            except EmailError as error:
-                record.update(ok=False, error=str(error))
-                _LOG.warning("mail not sent (%s): %s", subject, error)
-                if kind == "clear":
-                    # Not delivered: the next look tries again.
-                    with self._night_lock:
-                        self._night.set_notified(now, False)
-            with self._publish_lock:
-                self._last_email = record
+            delivered = False
+            if mail.enabled:
+                record: dict[str, object] = {"at": _iso(self._clock()), "kind": kind, "subject": subject}
+                try:
+                    self._mailer(mail, subject, text, attachments)
+                    record["ok"] = delivered = True
+                    _LOG.info("mail sent: %s", subject)
+                except EmailError as error:
+                    record.update(ok=False, error=str(error))
+                    _LOG.warning("mail not sent (%s): %s", subject, error)
+                with self._publish_lock:
+                    self._last_email = record
+            if push.enabled:
+                record = {"at": _iso(self._clock()), "kind": kind, "subject": subject}
+                try:
+                    self._pusher(push, subject, text)
+                    record["ok"] = delivered = True
+                    _LOG.info("push sent: %s", subject)
+                except PushError as error:
+                    record.update(ok=False, error=str(error))
+                    _LOG.warning("push not sent (%s): %s", subject, error)
+                with self._publish_lock:
+                    self._last_push = record
+            if kind == "clear" and not delivered:
+                # Nothing reached the operator: the next look tries again.
+                with self._night_lock:
+                    self._night.set_notified(now, False)
 
-        threading.Thread(target=deliver, name="mail", daemon=True).start()
+        threading.Thread(target=deliver, name="remind", daemon=True).start()
 
     def _notify(self, status: Mapping[str, object]) -> None:
         command = self._config.notify_command
@@ -703,6 +902,8 @@ class Monitor:
 
         if self._forecast is not None:
             self._forecast.start()
+        if self._seeing is not None:
+            threading.Thread(target=self._seeing.run, args=(stop,), name="seeing", daemon=True).start()
         while not stop.is_set():
             started = time.monotonic()
             look = threading.Thread(target=self._attempt_cycle, name="cycle", daemon=True)
@@ -721,6 +922,8 @@ class Monitor:
         self.cancel()
         if self._forecast is not None:
             self._forecast.stop()
+        if self._seeing is not None:
+            self._seeing.close()
         idle = self._cycle_lock.acquire(timeout=STOP_WAIT_SECONDS)
         try:
             self.fail("STOPPED", final=True)
@@ -730,8 +933,10 @@ class Monitor:
             for camera in self._cameras:
                 try:
                     camera.analyzer.save()
+                    if camera.reference is not None:
+                        camera.reference.save()
                 except OSError as error:
-                    _LOG.warning("camera %s: its fixed sources were not saved: %s", camera.config.name, error)
+                    _LOG.warning("camera %s: what it learned was not saved: %s", camera.config.name, error)
         finally:
             if idle:
                 self._cycle_lock.release()

@@ -97,6 +97,13 @@ class AnalysisParams:
     fixed_window_minutes: float = 30.0
     fixed_mature_minutes: float = 15.0
     fixed_fraction: float = 0.5
+    # With a clear-night reference for this sidereal time (see skyref): the share of the expected
+    # stars (twilight and moonlight allowed for) that is clear, and below which it is cloudy.
+    # None: the same as clear_coverage and cloudy_coverage.
+    clear_transparency: float | None = None
+    cloudy_transparency: float | None = None
+    # A reference expecting fewer stars than this is too noisy to judge thin cloud by.
+    min_expected_stars: int = 60
     # Background level above which a cell is blinded (Moon glare, lights) ...
     glare_level: float = 0.85
     # ... and, while the Moon is up, this many times the frame's median background (its halo).
@@ -138,7 +145,18 @@ class Assessment:
     cells_blinded: int = 0
     background: float | None = None
     frames: int = 0
+    # Stars seen over the stars a clear night shows at this sidereal time; None without a reference.
+    transparency: float | None = None
+    expected_stars: float | None = None
     overlay: Overlay | None = None
+
+    @property
+    def quality(self) -> float | None:
+        """How clear the sky is, 0..1: the lower of the share with stars and the transparency."""
+
+        if self.coverage is None:
+            return None
+        return self.coverage if self.transparency is None else min(self.coverage, self.transparency)
 
     def to_json(self) -> dict[str, object]:
         return {
@@ -158,6 +176,8 @@ class Assessment:
             },
             "background": None if self.background is None else round(self.background, 4),
             "frames": self.frames,
+            "transparency": None if self.transparency is None else round(self.transparency, 3),
+            "expectedStars": None if self.expected_stars is None else round(self.expected_stars),
         }
 
 
@@ -338,6 +358,7 @@ class CameraAnalyzer:
         self._content_id: str | None = None
         self._assessment: Assessment | None = None
         self._updates = 0
+        self._recent_counts: list[tuple[float, int]] = []
 
     def _start(self, shape: tuple[int, int]) -> FixedSourceTracker:
         params = self._params
@@ -362,7 +383,14 @@ class CameraAnalyzer:
         if self._tracker is not None and self._state_path is not None:
             self._tracker.save(self._state_path)
 
-    def assess(self, burst: FrameBurst, *, moon_strength: float = 0.0, reference_star_count: int = 0) -> Assessment:
+    def assess(
+        self,
+        burst: FrameBurst,
+        *,
+        moon_strength: float = 0.0,
+        reference_star_count: int = 0,
+        expected_stars: float | None = None,
+    ) -> Assessment:
         if burst.content_id == self._content_id and self._assessment is not None:
             # Nothing new from the camera; whether that is too old is the source's business.
             return self._assessment
@@ -400,14 +428,28 @@ class CameraAnalyzer:
         moving = ~fixed if seen_before is None else seen_before & ~fixed
         stars = xy[moving]
         count = len(stars)
+        # The median of the last three looks: a single noisy look does not make or break a clear sky.
+        self._recent_counts = [(t, c) for t, c in self._recent_counts if 0 <= when - t <= 300.0][-2:] + [(when, count)]
+        smoothed = sorted(c for _, c in self._recent_counts)[len(self._recent_counts) // 2]
+        clear_t = params.clear_transparency if params.clear_transparency is not None else params.clear_coverage
+        cloudy_t = params.cloudy_transparency if params.cloudy_transparency is not None else params.cloudy_coverage
+        transparency = None
+        if expected_stars is not None and expected_stars >= params.min_expected_stars:
+            transparency = min(1.0, smoothed / expected_stars)
         reference = params.reference_star_count or reference_star_count
         # Moonlight hides the faint stars: a bright Moon high up lowers what a clear sky must show.
         allowance = 1.0 - params.moon_allowance * moon_strength
-        if reference > 0:
+        if transparency is not None:
+            assert expected_stars is not None
+            required = max(5, math.ceil(clear_t * expected_stars - 1e-9))
+        elif reference > 0:
             required = max(5, math.ceil(params.min_star_ratio * allowance * reference - 1e-9))
         else:
             required = max(5, math.ceil(params.min_stars * allowance - 1e-9))
-        basis = reference if reference > 0 else max(count, params.min_stars)
+        if transparency is not None:
+            basis = expected_stars
+        else:
+            basis = reference if reference > 0 else max(count, params.min_stars)
         cells = params.grid_cells or int(np.clip(round(basis / params.stars_per_cell), 6, params.max_grid_cells))
         sky_area = image.size if self._mask is None else int(self._mask.sum())
         cell = max(8, int(round(math.sqrt(max(sky_area, 1) / cells))))
@@ -427,6 +469,18 @@ class CameraAnalyzer:
             verdict, reason = Verdict.UNKNOWN, "CONFIRMING"
         elif params.require_mature and not tracker.mature:
             verdict, reason = Verdict.UNKNOWN, "WARMING_UP"
+        elif transparency is not None:
+            # Thin cloud dims every star: the faint ones vanish while the sky still shows stars everywhere.
+            if transparency < cloudy_t:
+                verdict, reason = Verdict.CLOUDY, "FEW_STARS"
+            elif grid.coverage < params.cloudy_coverage:
+                verdict, reason = Verdict.CLOUDY, "LOW_COVERAGE"
+            elif grid.coverage >= params.clear_coverage and transparency >= clear_t:
+                verdict, reason = Verdict.CLEAR, "CLEAR"
+            elif grid.coverage >= params.clear_coverage:
+                verdict, reason = Verdict.PARTLY, "THIN_CLOUD"
+            else:
+                verdict, reason = Verdict.PARTLY, "PARTLY_CLOUDY"
         elif grid.coverage >= params.clear_coverage and count >= required:
             verdict, reason = Verdict.CLEAR, "CLEAR"
         elif grid.coverage >= params.cloudy_coverage and count >= 0.4 * required:
@@ -450,6 +504,8 @@ class CameraAnalyzer:
             cells_blinded=int(grid.blinded.sum()),
             background=median_level if usable_level.size else None,
             frames=burst.frames,
+            transparency=transparency,
+            expected_stars=expected_stars if transparency is not None else None,
             overlay=Overlay(
                 image=image,
                 stars=stars,

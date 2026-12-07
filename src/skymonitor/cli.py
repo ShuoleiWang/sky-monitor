@@ -30,6 +30,7 @@ from .mail import EmailError
 from .messages import resolve_language
 from .night import NightLog
 from .providers import build_providers
+from .push import PushError
 from .service import Monitor, SafetyHolder, build_source, write_text_atomic
 from .sources import IMAGE_SUFFIXES, FfmpegSource, FileSource, SourceError, find_ffmpeg, redact
 from .tray import run_tray
@@ -415,6 +416,86 @@ def _print_forecast(summary: dict[str, object], site: str, asked: list[dict[str,
     )
 
 
+def _seeing(args: argparse.Namespace) -> int:
+    from .config import SeeingConfig
+    from .fitsio import is_frame
+    from .seeinglog import SeeingLog, measure_path
+    from .service import sky_quality
+
+    if args.paths and not args.backfill and not Path(args.config).exists():
+        # Measuring pictures needs no settings file: the defaults apply.
+        settings, config, directory = SeeingConfig(), None, None
+    else:
+        config = load_config(args.config)
+        settings = config.seeing
+        directory = config.output.directory / "seeing"
+    if args.paths:
+        targets = [Path(p).expanduser() for p in args.paths]
+        if args.backfill:
+            folders = [t for t in targets if t.is_dir()]
+            if config is None or directory is None or len(folders) != len(targets) or settings.images is None:
+                print("sky-monitor: --backfill takes folders, and needs the [seeing] image folder", file=sys.stderr)
+                return 2
+            cache: dict = {}
+            log = SeeingLog(
+                settings,
+                directory,
+                longitude=config.site.longitude,
+                quality_at=lambda moment: sky_quality(config.output.directory / "history", moment, cache),
+                inline=True,
+            )
+            added = sum(log.scan(folder=folder.resolve(), everything=True) for folder in folders)
+            print(f"{added} frames added to {directory / 'frames.jsonl'}")
+            return 0
+        files = []
+        for target in targets:
+            files += sorted(p for p in target.rglob("*") if is_frame(p)) if target.is_dir() else [target]
+        rows = []
+        for frame in files:
+            try:
+                record = measure_path(str(frame), settings.optics_arcsec, settings.outer_scale_m)
+            except Exception as error:
+                record = {"error": str(error)}
+            record["file"] = frame.name
+            rows.append(record)
+            if not args.json and "skip" not in record:
+                print(
+                    f"{record.get('at', '-'):<25} {str(record.get('filter') or '-'):<5} "
+                    + (
+                        f"FWHM {record['fwhm']:.2f}  minor {record['minor']:.2f}  major {record['major']:.2f}  "
+                        f"stretch {record['elongation']:.2f}  stars {record['stars']:4d}  "
+                        + (
+                            f"seeing {record['seeing']:.2f}  DIMM {record['dimm']:.2f}"
+                            if "seeing" in record
+                            else "no airmass"
+                        )
+                        if "fwhm" in record
+                        else f"not measured: {record.get('error')}"
+                    )
+                    + f"  {frame.name}"
+                )
+        if args.json:
+            print(json.dumps(rows, ensure_ascii=False, indent=1))
+        return 0
+    assert config is not None and directory is not None
+    log = SeeingLog(settings, directory, longitude=config.site.longitude, inline=True)
+    nights = log.nights(args.nights)
+    if args.json:
+        print(json.dumps(nights, ensure_ascii=False, indent=1))
+        return 0
+    if not nights:
+        print("the seeing log is empty")
+    for night in nights:
+        if night.get("used"):
+            print(
+                f"{night['night']}  {night['median']:.2f}″  ({night['p10']:.2f}–{night['p90']:.2f})  "
+                f"DIMM {night['dimm']:.2f}″  {night['used']}/{night['frames']} frames  {' '.join(night['filters'])}"
+            )
+        else:
+            print(f"{night['night']}  –  0/{night['frames']} frames")
+    return 0
+
+
 def _forecast(args: argparse.Namespace) -> int:
     config = load_config(args.config)
     site = config.site
@@ -512,22 +593,24 @@ def _start(config: Config, *, verbose: bool, console: bool) -> tuple[Monitor, Al
 
     holder = SafetyHolder()
     try:
+        # The log first: the monitor already reports while it starts (learning its references).
+        config.output.directory.mkdir(parents=True, exist_ok=True)
+        handlers: list[logging.Handler] = [logging.StreamHandler()] if console else []
+        handlers.append(
+            logging.handlers.RotatingFileHandler(
+                config.output.directory / "sky-monitor.log", maxBytes=2_000_000, backupCount=3, encoding="utf-8"
+            )
+        )
+        logging.basicConfig(
+            level=logging.DEBUG if verbose else logging.INFO,
+            format="%(asctime)s %(levelname)s %(message)s",
+            handlers=handlers,
+            force=True,
+        )
         monitor = Monitor(config, holder=holder, panel_url=_page_url(config))
     except OSError as error:
         _tell(f"sky-monitor: cannot use {config.output.directory}: {error}")
         return None
-    handlers: list[logging.Handler] = [logging.StreamHandler()] if console else []
-    handlers.append(
-        logging.handlers.RotatingFileHandler(
-            config.output.directory / "sky-monitor.log", maxBytes=2_000_000, backupCount=3, encoding="utf-8"
-        )
-    )
-    logging.basicConfig(
-        level=logging.DEBUG if verbose else logging.INFO,
-        format="%(asctime)s %(levelname)s %(message)s",
-        handlers=handlers,
-        force=True,
-    )
     server = None
     if config.alpaca.enabled:
         panel = ControlPanel(
@@ -664,6 +747,20 @@ def _test_email(args: argparse.Namespace) -> int:
     return 0
 
 
+def _test_push(args: argparse.Namespace) -> int:
+    config = load_config(args.config)
+    if not config.push.enabled:
+        print("sky-monitor: [push] enabled = false in the settings", file=sys.stderr)
+        return 2
+    try:
+        Monitor(config, panel_url=_page_url(config)).send_test_push()
+    except PushError as error:
+        print(f"sky-monitor: push failed: {error}", file=sys.stderr)
+        return 1
+    print(f"sky-monitor: test push sent through {config.push.service}")
+    return 0
+
+
 def _autostart(args: argparse.Namespace) -> int:
     """A shortcut in the Windows Startup folder that opens the tray at log-on."""
 
@@ -747,6 +844,7 @@ def main(argv: list[str] | None = None) -> int:
     roof.add_argument("mark", choices=("opened", "cancel", "read", "status"))
 
     with_config("test-email", _test_email, "send a test mail with the [email] settings")
+    with_config("test-push", _test_push, "send a test WeChat push with the [push] settings")
 
     autostart = commands.add_parser("autostart", help="start the tray at Windows log-on")
     autostart.add_argument("--config", default="")
@@ -774,6 +872,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     calibrate.add_argument("--minutes", type=float, default=30.0, help="how far back to read the history (default 30)")
     calibrate.add_argument("--force", action="store_true", help="accept an unsteady star count")
+
+    seeing_command = with_config(
+        "seeing",
+        _seeing,
+        "the seeing log by night; with frames or folders: measure them (--backfill: and add them to the log)",
+    )
+    seeing_command.add_argument("paths", nargs="*", help="light frames or folders of them")
+    seeing_command.add_argument("--backfill", action="store_true", help="add the measured frames to the log")
+    seeing_command.add_argument("--nights", type=int, default=30)
+    seeing_command.add_argument("--json", action="store_true")
 
     analyze = commands.add_parser("analyze", help="analyse a picture, a video file or a stream address once")
     analyze.add_argument("input")
