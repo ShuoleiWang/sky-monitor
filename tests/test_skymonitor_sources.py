@@ -193,6 +193,9 @@ def test_passwords_are_removed_from_text() -> None:
     assert redact("rtsp://admin:hunter2@10.0.0.9:554/a?x=1") == "rtsp://admin:***@10.0.0.9:554/a?x=1"
     assert redact("http://host/snap?user=a&password=hunter2&ch=1") == "http://host/snap?user=a&password=***&ch=1"
     assert redact("nothing secret here") == "nothing secret here"
+    # Passwords typed without percent-encoding, and a mail address as the user.
+    assert redact("rtsp://viewer:p@ss/12@10.0.0.9/a") == "rtsp://viewer:***@10.0.0.9/a"
+    assert redact("rtsp://me@site.org:pw@cam/a failed") == "rtsp://me@site.org:***@cam/a failed"
 
 
 def test_pgm_frames_are_read_up_to_the_first_incomplete_one() -> None:

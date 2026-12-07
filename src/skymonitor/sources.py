@@ -34,7 +34,8 @@ IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".
 _DEEP_MODES = frozenset({"I;16", "I;16L", "I;16B", "I;16N", "I"})
 _MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024
 _PGM_HEADER = re.compile(rb"P5\s+(\d+)\s+(\d+)\s+(\d+)\s")
-_URL_PASSWORD = re.compile(r"(?P<head>[A-Za-z][A-Za-z0-9+.\-]*://[^/@:\s]*):[^/@\s]*@")
+# Up to the last "@" of the address: a password typed with "/" or "@" in it is hidden whole.
+_URL_PASSWORD = re.compile(r"(?P<head>[A-Za-z][A-Za-z0-9+.\-]*://[^/:\s]*):\S*@")
 _QUERY_SECRET = re.compile(r"(?i)\b(password|passwd|pwd|token|secret|key|auth)=[^&\s]+")
 
 

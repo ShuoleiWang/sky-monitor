@@ -65,7 +65,7 @@ class Site:
         )
 
     def ask(self, method: str, path: str, client: str, payload: object = None, **headers: str) -> FakeRequest:
-        names = {"page": "X-Sky-Monitor", "code": "X-Control-Code"}
+        names = {"page": "X-Sky-Monitor", "code": "X-Control-Code", "host": "Host"}
         request = FakeRequest(method, path, client, payload, {names[key]: value for key, value in headers.items()})
         self.server._serve(request, method)
         return request
@@ -219,7 +219,7 @@ def test_web_settings_are_read_strictly(tmp_path, monkeypatch) -> None:
 def test_one_setting_is_written_and_everything_else_kept(tmp_path) -> None:
     path = tmp_path / "s.toml"
     path.write_text(
-        '# my notes\n[web]\nshare = "lan" # shared\ncontrol_code = "old1"\n\n[[camera]]\nname = "sky"\n',
+        '# my notes\n[web]\nshare = "lan" # shared\ncontrol_code = "old1"\n\n[[camera]]\nname = "sky"\ntype = "file"\npath = "x.png"\n',
         encoding="utf-8",
     )
 
@@ -231,10 +231,25 @@ def test_one_setting_is_written_and_everything_else_kept(tmp_path) -> None:
     assert text.startswith('# my notes\n[web]\nshare = "lan" # shared\n')
     assert text.rstrip().endswith('[output]\ndirectory = "D:/data"')
     fresh = tmp_path / "t.toml"
-    fresh.write_text('[[camera]]\nname = "sky"\n[web]\n', encoding="utf-8")
+    fresh.write_text('[[camera]]\nname = "sky"\ntype = "file"\npath = "x.png"\n[web]\n', encoding="utf-8")
     set_setting(fresh, "web", "control_code", "abc12")
     assert fresh.read_text(encoding="utf-8").endswith('[web]\ncontrol_code = "abc12"\n')
     before = path.read_text(encoding="utf-8")
     with pytest.raises(ConfigError):
         set_setting(path, "we]b", "x", "y")
     assert path.read_text(encoding="utf-8") == before
+
+
+def test_a_page_from_elsewhere_cannot_reach_the_panel_through_its_own_domain(site) -> None:
+    local = site()
+
+    rebound = local.ask("POST", "/api/roof", LOCAL, {"opened": True}, page="1", host="sky.attacker.example:11112")
+    settings = local.ask("GET", "/api/settings", LOCAL, host="sky.attacker.example")
+    device = local.ask("GET", "/api/v1/safetymonitor/0/issafe", LOCAL, host="sky.attacker.example")
+
+    assert rebound.status == 403 and settings.status == 403 and not local.monitor.night_state().roof_opened
+    assert device.status == 200  # reading a safety device changes nothing
+    unplugged = local.ask("PUT", "/api/v1/safetymonitor/0/connected", LOCAL, host="sky.attacker.example")
+    assert unplugged.status == 403
+    for host in ("127.0.0.1:11112", "localhost:11112", "[::1]:11112", "localhost", ""):
+        assert local.ask("GET", "/api/status", LOCAL, host=host).status == 200

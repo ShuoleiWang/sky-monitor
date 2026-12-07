@@ -47,9 +47,10 @@ def get_json(
         url,
         headers={"User-Agent": _USER_AGENT, "Accept": "application/json", "Accept-Encoding": "gzip", **(headers or {})},
     )
-    deadline = time.monotonic() + timeout
     try:
         with urlopen(request, timeout=timeout) as response:
+            # The answer's own time limit, after the connection (which may have been tried twice).
+            deadline = time.monotonic() + timeout
             chunks: list[bytes] = []
             size = 0
             while True:

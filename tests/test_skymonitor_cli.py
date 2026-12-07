@@ -4,11 +4,10 @@ import json
 from datetime import UTC, datetime, timedelta
 
 import numpy as np
-import pytest
 from PIL import Image
 
 from skymonitor.cli import main
-from skymonitor.config import ConfigError, load_config
+from skymonitor.config import load_config
 from skymonitor.synthetic import SkyScene
 
 SETTINGS = """
@@ -33,19 +32,16 @@ def _iso(moment: datetime) -> str:
     return moment.isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def test_init_writes_settings_that_load_and_never_overwrites(tmp_path, monkeypatch, capsys) -> None:
+def test_init_writes_settings_that_load_and_never_overwrites(tmp_path, capsys) -> None:
     path = tmp_path / "sky-monitor.toml"
 
     assert main(["init", str(path)]) == 0
     assert main(["init", str(path)]) == 2
     assert "not overwritten" in capsys.readouterr().err
 
-    monkeypatch.delenv("SKY_CAMERA_PASSWORD", raising=False)
-    with pytest.raises(ConfigError):
-        load_config(path)
-    monkeypatch.setenv("SKY_CAMERA_PASSWORD", "hunter2")
+    # No camera yet: the monitor starts and the page's Settings add one.
     config = load_config(path)
-    assert config.cameras[0].address == "rtsp://USER:hunter2@192.168.1.64:554/Streaming/Channels/101"
+    assert config.cameras == ()
     assert (config.alpaca.host, config.alpaca.port) == ("127.0.0.1", 11112)
     assert config.site.latitude is None
 
@@ -277,3 +273,16 @@ def test_forecast_refresh_asks_every_source_and_says_how_it_went(tmp_path, capsy
     monkeypatch.setattr(cli, "build_providers", lambda settings: [Source("slow", None)])
     (tmp_path / "sky-monitor-data" / "forecast" / "latest.json").unlink()
     assert main(["forecast", "--config", str(path), "--refresh"]) == 1
+
+
+def test_commands_find_the_installed_settings_without_config(tmp_path, monkeypatch, capsys) -> None:
+    settings = tmp_path / "product" / "sky-monitor.toml"
+    settings.parent.mkdir()
+    settings.write_text(SETTINGS, encoding="utf-8")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    monkeypatch.setenv("SKY_MONITOR_CONFIG", str(settings))
+
+    assert main(["roof", "status"]) == 0
+    assert '"roofOpened": false' in capsys.readouterr().out

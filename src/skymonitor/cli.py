@@ -16,6 +16,8 @@ import sys
 import threading
 import time
 import uuid
+import webbrowser
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -80,7 +82,10 @@ def _init(args: argparse.Namespace) -> int:
     except FileExistsError:
         print(f"sky-monitor: {path} exists; it was not overwritten", file=sys.stderr)
         return 2
-    print(f"Wrote {path}. Set the camera address in it, then run: sky-monitor doctor --config {path}")
+    print(
+        f"Wrote {path}. Start the monitor (sky-monitor run --config {path}) and add a camera under Settings"
+        " on its page (http://127.0.0.1:11112/settings), or set one in the file."
+    )
     return 0
 
 
@@ -98,7 +103,9 @@ def _port_state(host: str, port: int) -> str:
 def _doctor(args: argparse.Namespace) -> int:
     config = load_config(args.config)
     report: dict[str, object] = {"version": __version__, "ffmpeg": None, "site": None, "cameras": []}
-    healthy = True
+    healthy = bool(config.cameras)
+    if not config.cameras:
+        report["problem"] = "no camera is set up: add one under Settings on the page, or in the file"
     if any(camera.kind == "stream" for camera in config.cameras):
         try:
             report["ffmpeg"] = find_ffmpeg(config.ffmpeg or None)
@@ -588,10 +595,23 @@ def _page_url(config: Config) -> str:
     return f"http://{host}:{config.alpaca.port}/" if config.alpaca.enabled else ""
 
 
-def _start(config: Config, *, verbose: bool, console: bool) -> tuple[Monitor, AlpacaServer | None] | None:
-    """The monitor with its server, logging set up; None (after telling why) when it cannot start."""
+def _start(
+    config: Config,
+    *,
+    verbose: bool,
+    console: bool,
+    holder: SafetyHolder | None = None,
+    server: AlpacaServer | None = None,
+    on_saved: Callable[[], str] | None = None,
+    pending: Callable[[], bool] | None = None,
+) -> tuple[Monitor, AlpacaServer | None] | None:
+    """The monitor with its server, logging set up; None (after telling why) when it cannot start.
 
-    holder = SafetyHolder()
+    A running ``server`` that listens where the settings ask goes on serving, now for this
+    monitor; otherwise it is replaced, and what clients connected to stays connected.
+    """
+
+    holder = holder or SafetyHolder()
     try:
         # The log first: the monitor already reports while it starts (learning its references).
         config.output.directory.mkdir(parents=True, exist_ok=True)
@@ -611,7 +631,9 @@ def _start(config: Config, *, verbose: bool, console: bool) -> tuple[Monitor, Al
     except OSError as error:
         _tell(f"sky-monitor: cannot use {config.output.directory}: {error}")
         return None
-    server = None
+    if server is not None and not config.alpaca.enabled:
+        server.stop()
+        server = None
     if config.alpaca.enabled:
         panel = ControlPanel(
             monitor,
@@ -623,37 +645,23 @@ def _start(config: Config, *, verbose: bool, console: bool) -> tuple[Monitor, Al
             share=config.web.share,
             control_code=config.web.control_code,
             lan_url=f"http://{address}:{config.alpaca.port}/" if (address := _lan_address()) else "",
+            ffmpeg=config.ffmpeg,
+            on_settings_saved=on_saved,
+            settings_pending=pending,
         )
         bind_host, devices_shared = _serving(config)
-        # The port may still be held by an instance that is shutting down: wait for it a while.
-        deadline = time.monotonic() + PORT_WAIT_SECONDS
-        while True:
-            try:
-                server = AlpacaServer(
-                    _devices(holder, config),
-                    host=bind_host,
-                    port=config.alpaca.port,
-                    discovery=config.alpaca.discovery,
-                    location=config.site.name,
-                    panel=panel,
-                    alpaca_remote=devices_shared,
-                )
-                break
-            except OSError as error:
-                if time.monotonic() < deadline:
-                    logging.warning(
-                        "port %s:%d is busy (%s); trying again", config.alpaca.host, config.alpaca.port, error
-                    )
-                    time.sleep(2.0)
-                    continue
+        binding = {"discovery": config.alpaca.discovery, "alpaca_remote": devices_shared}
+        if server is not None and server.serves(bind_host, config.alpaca.port, **binding):
+            server.attach(_devices(holder, config), location=config.site.name, panel=panel)
+        else:
+            connected: list[bool] = []
+            if server is not None:
+                connected = server.connected_flags()
+                server.stop()
+            server = _serve(config, holder, panel, bind_host, devices_shared, connected)
+            if server is None:
                 monitor.close()
-                reason = (
-                    f"sky-monitor: cannot serve on {bind_host}:{config.alpaca.port}: {error} (is it already running?)"
-                )
-                logging.error(reason)
-                _tell(reason)
                 return None
-        server.start()
         monitor.set_automation_probe(server.any_connected)
         logging.info(
             "status page on %s:%d (%s), safety devices for %s",
@@ -671,22 +679,161 @@ def _start(config: Config, *, verbose: bool, console: bool) -> tuple[Monitor, Al
     return monitor, server
 
 
+def _serve(
+    config: Config,
+    holder: SafetyHolder,
+    panel: ControlPanel,
+    bind_host: str,
+    devices_shared: bool,
+    connected: Sequence[bool],
+) -> AlpacaServer | None:
+    """A new server, started; None (after telling why) when the port cannot be had."""
+
+    # The port may still be held by an instance that is shutting down: wait for it a while.
+    deadline = time.monotonic() + PORT_WAIT_SECONDS
+    while True:
+        try:
+            server = AlpacaServer(
+                _devices(holder, config),
+                host=bind_host,
+                port=config.alpaca.port,
+                discovery=config.alpaca.discovery,
+                location=config.site.name,
+                panel=panel,
+                alpaca_remote=devices_shared,
+                connected=connected,
+            )
+            break
+        except OSError as error:
+            if time.monotonic() < deadline:
+                logging.warning("port %s:%d is busy (%s); trying again", bind_host, config.alpaca.port, error)
+                time.sleep(2.0)
+                continue
+            reason = f"sky-monitor: cannot serve on {bind_host}:{config.alpaca.port}: {error} (is it already running?)"
+            logging.error(reason)
+            _tell(reason)
+            return None
+    server.start()
+    return server
+
+
+class _Watch:
+    """The monitor and its server; started over in this process when the page saves new settings."""
+
+    def __init__(self, path: Path, *, verbose: bool, console: bool) -> None:
+        self.path = path
+        self._verbose = verbose
+        self._console = console
+        # Saves asked for and saves applied: settings are pending while they differ.
+        self._lock = threading.Lock()
+        self._requested = 0
+        self._applied = 0
+        # One answer for the safety devices, whichever monitor gives it.
+        self.holder = SafetyHolder()
+        self.config: Config | None = None
+        self.monitor: Monitor | None = None
+        self.server: AlpacaServer | None = None
+
+    def pending(self) -> bool:
+        with self._lock:
+            return self._requested != self._applied
+
+    def start(self, config: Config) -> bool:
+        started = _start(
+            config,
+            verbose=self._verbose,
+            console=self._console,
+            holder=self.holder,
+            server=self.server,
+            on_saved=self.request_reload,
+            pending=self.pending,
+        )
+        if started is None:
+            return False
+        self.config = config
+        self.monitor, self.server = started
+        return True
+
+    def _may_apply(self) -> bool:
+        """Not while software reads the safety devices and the roof may be open: starting over reads unsafe."""
+
+        server, monitor = self.server, self.monitor
+        if server is None or monitor is None or not server.any_connected():
+            return True
+        status = monitor.latest_status()
+        return not (status is not None and status.get("safe") is True)
+
+    def request_reload(self) -> str:
+        """Apply the saved settings: "now", or "deferred" until the roof's answer is "closed"."""
+
+        with self._lock:
+            self._requested += 1
+        return "now" if self._may_apply() else "deferred"
+
+    def run(self, stop: threading.Event) -> None:
+        """Watch until ``stop`` is set, starting over whenever saved settings may be applied."""
+
+        while not stop.is_set() and self.monitor is not None:
+            generation = threading.Event()
+
+            def watch(generation: threading.Event = generation) -> None:
+                while not stop.wait(1.0):
+                    if self.pending() and self._may_apply():
+                        break
+                generation.set()
+
+            threading.Thread(target=watch, name="settings", daemon=True).start()
+            self.monitor.run(generation)
+            if stop.is_set():
+                return
+            logging.info("applying the saved settings")
+            with self._lock:
+                target = self._requested
+            config = self.config
+            # The server goes on answering (unsafe meanwhile); only the monitor starts over.
+            self.monitor.close()
+            try:
+                config = load_config(self.path)
+            except ConfigError as error:
+                logging.error("the saved settings cannot be used (%s); the previous ones stay", error)
+            started = config is not None and self.start(config)
+            with self._lock:
+                self._applied = target
+            if not started:
+                stop.set()
+
+    def close(self) -> None:
+        if self.server is not None:
+            self.server.stop()
+        if self.monitor is not None:
+            self.monitor.close()
+
+
+class _Current:
+    """Whichever monitor the watch runs now (the tray's menu outlives a start-over)."""
+
+    def __init__(self, watch: _Watch) -> None:
+        self._watch = watch
+
+    def __getattr__(self, name: str):
+        return getattr(self._watch.monitor, name)
+
+
 def _run(args: argparse.Namespace) -> int:
     config = load_config(args.config)
-    started = _start(config, verbose=args.verbose, console=True)
-    if started is None:
+    watch = _Watch(Path(args.config), verbose=args.verbose, console=True)
+    if not watch.start(config):
         return 2
-    monitor, server = started
+    if not config.cameras and (url := _page_url(config)):
+        print(f"sky-monitor: no camera is set up yet; add one at {url}settings", file=sys.stderr)
     stop = threading.Event()
     for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), lambda *_: stop.set())
     try:
-        monitor.run(stop)
+        watch.run(stop)
     finally:
-        if server is not None:
-            server.stop()
-        monitor.close()
+        watch.close()
         print("sky-monitor: stopped; the published status now reads not safe", file=sys.stderr)
     return 0
 
@@ -694,29 +841,27 @@ def _run(args: argparse.Namespace) -> int:
 def _tray(args: argparse.Namespace) -> int:
     path = Path(args.config) if args.config else default_config_path()
     if not path.is_file():
+        # The first start: a settings file without a camera; the page's Settings add one.
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(TEMPLATE, encoding="utf-8")
-        _tell(f"Sky Monitor wrote its settings file: {path}\nFill in the camera and start it again.")
-        if sys.platform == "win32":
-            os.startfile(path.parent)  # type: ignore[attr-defined]
-        return 2
     try:
         config = load_config(path)
     except ConfigError as error:
         _tell(f"sky-monitor: settings: {error}")
         return 2
-    started = _start(config, verbose=args.verbose, console=not getattr(sys, "frozen", False))
-    if started is None:
+    watch = _Watch(path, verbose=args.verbose, console=not getattr(sys, "frozen", False))
+    if not watch.start(config):
         return 2
-    monitor, server = started
+    url = _page_url(config)
+    if not config.cameras and url:
+        webbrowser.open(url + "settings")
     stop = threading.Event()
     try:
-        return run_tray(monitor, stop, language=resolve_language(config.language), url=_page_url(config))
+        current: Monitor = _Current(watch)  # type: ignore[assignment]
+        return run_tray(current, stop, language=resolve_language(config.language), url=url, run=watch.run)
     finally:
         stop.set()
-        if server is not None:
-            server.stop()
-        monitor.close()
+        watch.close()
 
 
 def _roof(args: argparse.Namespace) -> int:
@@ -823,7 +968,9 @@ def main(argv: list[str] | None = None) -> int:
 
     def with_config(name: str, handler, summary: str) -> argparse.ArgumentParser:
         command = commands.add_parser(name, help=summary)
-        command.add_argument("--config", default="sky-monitor.toml", help="settings file (default: sky-monitor.toml)")
+        command.add_argument(
+            "--config", default="", help="settings file (default: ./sky-monitor.toml, else the installed product's)"
+        )
         command.set_defaults(handler=handler)
         return command
 
@@ -899,6 +1046,8 @@ def main(argv: list[str] | None = None) -> int:
     analyze.set_defaults(handler=_analyze)
 
     args = parser.parse_args(argv)
+    if getattr(args, "config", None) == "" and args.command not in ("tray", "autostart"):
+        args.config = str(default_config_path())
     try:
         return int(args.handler(args))
     except ConfigError as error:

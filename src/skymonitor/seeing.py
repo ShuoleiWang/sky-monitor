@@ -131,6 +131,8 @@ def saturation_level(header: Mapping[str, Any], image: np.ndarray) -> float:
         if value and value > 0:
             return value
     bitpix = int(_number(header, "BITPIX") or -32)
+    if bitpix == 8:  # unsigned bytes
+        return 255.0 + (_number(header, "BZERO") or 0.0)
     if bitpix > 0:
         zero = _number(header, "BZERO") or 0.0
         return (2.0 ** (bitpix - 1) - 1.0 + zero) if zero else 2.0 ** (bitpix - 1) - 1.0

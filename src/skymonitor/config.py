@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-import json
 import os
 import re
+import threading
+import time
 import tomllib
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from . import tomledit
 from .analysis import AnalysisParams, SkyRegion
 from .decision import DecisionParams
 from .mail import EmailSettings
@@ -86,6 +89,8 @@ class ReminderPolicy:
     on_clear: bool = True
     on_clear_lost: bool = True
     repeat_minutes: float = 30.0
+    # While it is dark: when a camera has delivered nothing for half an hour, and when it is back.
+    on_camera_lost: bool = True
 
 
 @dataclass(frozen=True)
@@ -152,8 +157,8 @@ class Config:
     path: Path
     language: str
     interval_seconds: float
-    # Between looks while there is nothing to watch: daylight without site coordinates,
-    # or the roof marked open.
+    # Between looks while there is nothing to watch (daylight, the roof marked open, every camera
+    # blinded, no camera yet) and the roof may not be open.
     idle_interval_seconds: float
     ffmpeg: str
     site: SiteConfig
@@ -203,6 +208,10 @@ class _Table:
         if not isinstance(value, kind) or (kind is not bool and isinstance(value, bool)):
             raise ConfigError(f"{self._path(key)}: expected {_KIND_NAMES[kind]}")
         if (low is not None and value < low) or (high is not None and value > high):
+            if high is None:
+                raise ConfigError(f"{self._path(key)}: {value} is below {low}")
+            if low is None:
+                raise ConfigError(f"{self._path(key)}: {value} is above {high}")
             raise ConfigError(f"{self._path(key)}: {value} is outside {low} .. {high}")
         if choices and value not in choices:
             raise ConfigError(f"{self._path(key)}: expected one of {', '.join(choices)}")
@@ -332,6 +341,12 @@ def _camera(table: _Table, base: AnalysisParams, root: Path) -> CameraConfig:
     return camera
 
 
+def parse_camera(entry: Mapping[str, object], root: Path) -> CameraConfig:
+    """One ``[[camera]]`` table on its own (relative paths from ``root``), with the default analysis."""
+
+    return _camera(_Table(dict(entry), "camera"), AnalysisParams(), root)
+
+
 def parse_config(data: dict, path: Path) -> Config:
     root = path.parent
     top = _Table(data, "")
@@ -382,11 +397,9 @@ def parse_config(data: dict, path: Path) -> Config:
 
     entries = top.take("camera", list, [])
     cameras = tuple(_camera(_Table(entry, f"camera[{index}]"), base, root) for index, entry in enumerate(entries))
-    if not cameras:
-        raise ConfigError("camera: at least one [[camera]] is required")
     if len({camera.name for camera in cameras}) != len(cameras):
         raise ConfigError("camera: every camera needs its own name")
-    if decision.min_cameras > len(cameras):
+    if cameras and decision.min_cameras > len(cameras):
         raise ConfigError("decision.min_cameras: more than the cameras that are configured")
 
     output_table = top.table("output")
@@ -461,6 +474,7 @@ def parse_config(data: dict, path: Path) -> Config:
         on_clear=reminders_table.take("on_clear", bool, email.on_clear),
         on_clear_lost=reminders_table.take("on_clear_lost", bool, email.on_clear_lost),
         repeat_minutes=reminders_table.take("repeat_minutes", float, email.repeat_minutes, low=0.0, high=1440.0),
+        on_camera_lost=reminders_table.take("on_camera_lost", bool, True),
     )
     reminders_table.finish()
 
@@ -534,36 +548,83 @@ def parse_config(data: dict, path: Path) -> Config:
     return config
 
 
+# The page, push sign-up and the tray may write the settings at the same moment.
+_WRITE_LOCK = threading.Lock()
+
+
+def update_settings(
+    path: Path | str,
+    tables: Mapping[str, Mapping[str, object]] | None = None,
+    cameras: Sequence[Mapping[str, object]] | None = None,
+) -> Config:
+    """Write settings into the file in place, keeping its comments and everything not named.
+
+    ``tables`` gives tables' keys their new values; None removes a key, so that its default
+    applies.  ``cameras``, when given, is the complete list: an entry edits the ``[[camera]]``
+    numbered by its ``"index"`` (from 0; None adds a camera) and the cameras left out are
+    removed.  Nothing is written unless the result is valid settings, which are returned.
+    """
+
+    with _WRITE_LOCK:
+        return _update_settings(Path(path), tables or {}, cameras)
+
+
+def _update_settings(
+    path: Path, tables: Mapping[str, Mapping[str, object]], cameras: Sequence[Mapping[str, object]] | None
+) -> Config:
+    text = path.read_text(encoding="utf-8")
+    try:
+        for table, values in tables.items():
+            for key, value in values.items():
+                if value is None:
+                    text = tomledit.delete_value(text, table, key)
+                else:
+                    text = tomledit.set_value(text, table, key, value)
+        if cameras is not None:
+            existing = tomledit.count(text, "camera")
+            kept = [entry["index"] for entry in cameras if entry.get("index") is not None]
+            if len(set(kept)) != len(kept) or any(not isinstance(i, int) or not 0 <= i < existing for i in kept):
+                raise ConfigError("camera: the list does not match the settings file; reload the page")
+            for entry in cameras:
+                index = entry.get("index")
+                if index is None:
+                    continue
+                for key, value in entry.items():
+                    if key == "index":
+                        continue
+                    if value is None:
+                        text = tomledit.delete_value(text, "camera", key, occurrence=index)
+                    else:
+                        text = tomledit.set_value(text, "camera", key, value, occurrence=index)
+            for index in sorted(set(range(existing)) - set(kept), reverse=True):
+                text = tomledit.remove_table(text, "camera", index)
+            for entry in cameras:
+                if entry.get("index") is None:
+                    values = {k: v for k, v in entry.items() if k != "index" and v is not None}
+                    text = tomledit.add_table(text, "camera", values, before="output")
+        data = tomllib.loads(text)
+    except (TypeError, ValueError) as error:  # TOMLDecodeError is a ValueError
+        raise ConfigError(f"{path.name}: the change would not parse: {error}") from error
+    config = parse_config(data, path.resolve())
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(text, encoding="utf-8")
+    for attempt in range(6):
+        try:
+            os.replace(temporary, path)
+            break
+        except PermissionError:
+            # Windows refuses while another program (an editor, a virus scanner) reads the file.
+            if attempt == 5:
+                temporary.unlink(missing_ok=True)
+                raise
+            time.sleep(0.1 * (attempt + 1))
+    return config
+
+
 def set_setting(path: Path, section: str, key: str, value: str | bool | int | float) -> None:
     """Write ``key = value`` into ``[section]`` of the settings file, keeping everything else."""
 
-    path = Path(path)
-    text = path.read_text(encoding="utf-8")
-    lines = text.splitlines(keepends=True)
-    literal = json.dumps(value, ensure_ascii=False)
-    header = re.compile(rf"^\s*\[{re.escape(section)}\]\s*(#.*)?$")
-    any_header = re.compile(r"^\s*\[")
-    assignment = re.compile(rf"^\s*{re.escape(key)}\s*=")
-    start = next((index for index, line in enumerate(lines) if header.match(line)), None)
-    if start is None:
-        if lines and not lines[-1].endswith("\n"):
-            lines[-1] += "\n"
-        lines += ["\n", f"[{section}]\n", f"{key} = {literal}\n"]
-    else:
-        end = next((i for i in range(start + 1, len(lines)) if any_header.match(lines[i])), len(lines))
-        found = next((i for i in range(start + 1, end) if assignment.match(lines[i])), None)
-        if found is None:
-            lines.insert(start + 1, f"{key} = {literal}\n")
-        else:
-            lines[found] = f"{key} = {literal}\n"
-    updated = "".join(lines)
-    try:
-        tomllib.loads(updated)
-    except tomllib.TOMLDecodeError as error:
-        raise ConfigError(f"{path.name}: the change would not parse: {error}") from error
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(updated, encoding="utf-8")
-    os.replace(temporary, path)
+    update_settings(path, {section: {key: value}})
 
 
 def load_config(path: Path | str) -> Config:
@@ -617,11 +678,13 @@ name = "My observatory"
 # threshold_sigma = 4.5        # detection threshold over the local noise
 # drift_px_per_minute = 8      # how fast stars cross the frame at most
 
-# One [[camera]] per camera.  type = "stream" reads anything ffmpeg can open.
-[[camera]]
-name = "sky"
-type = "stream"
-url = "rtsp://USER:${SKY_CAMERA_PASSWORD}@192.168.1.64:554/Streaming/Channels/101"
+# One [[camera]] per camera.  The page's Settings (http://127.0.0.1:11112/settings)
+# add, test and outline cameras and write them here.  By hand: remove the '#' in
+# front of the lines of a camera.  type = "stream" reads anything ffmpeg can open:
+# [[camera]]
+# name = "sky"
+# type = "stream"
+# url = "rtsp://USER:${SKY_CAMERA_PASSWORD}@192.168.1.64:554/Streaming/Channels/101"
 # frames = 16                  # frames taken per look ...
 # seconds = 8                  # ... spread over this many seconds
 # max_width = 1920             # larger frames are scaled down
@@ -702,6 +765,7 @@ url = "rtsp://USER:${SKY_CAMERA_PASSWORD}@192.168.1.64:554/Streaming/Channels/10
 # on_clear = true              # when the roof may open
 # on_clear_lost = true         # when that is no longer so
 # repeat_minutes = 30          # repeat the first until "Read" or "Roof opened" is pressed (0: once)
+# on_camera_lost = true        # while it is dark: a camera that delivered nothing for 30 minutes, and its return
 
 [operator]
 # pause_when_opened = true     # after "roof opened" is marked, stop watching for the rest of the night;

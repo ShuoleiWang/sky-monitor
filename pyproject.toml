@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sky-monitor"
-version = "0.1.0a1"
+version = "0.1.0"
 description = "Decides from observatory sky cameras whether the roof may open and imaging may start; serves the answer as ASCOM Alpaca SafetyMonitor devices"
 readme = "README.md"
 requires-python = ">=3.11"

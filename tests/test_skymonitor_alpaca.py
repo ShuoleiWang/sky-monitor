@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import json
 import socket
 import urllib.error
@@ -188,3 +189,36 @@ def test_a_taken_port_is_an_error_and_discovery_can_be_off() -> None:
             AlpacaServer([], host="127.0.0.1", port=first.port, discovery=False)
     finally:
         first.stop()
+
+
+def test_a_server_that_takes_over_keeps_the_clients_connected_and_lets_go_of_old_connections() -> None:
+    def devices(site: str) -> list[SafetyDevice]:
+        return [
+            SafetyDevice("Sky Monitor - roof may open", site, "id-roof", lambda: True),
+            SafetyDevice("Sky Monitor - imaging may run", site, "id-imaging", lambda: True),
+        ]
+
+    old = AlpacaServer(devices("old"), host="127.0.0.1", port=0, discovery=False)
+    old.start()
+    try:
+        assert _call(old, "PUT", "/api/v1/safetymonitor/0/connected", {"Connected": "True"})[0] == 200
+        kept = http.client.HTTPConnection("127.0.0.1", old.port, timeout=10)
+        kept.request("GET", "/api/v1/safetymonitor/0/issafe")
+        assert json.loads(kept.getresponse().read())["Value"] is True
+        # The same server for another monitor: one kept-alive connection reads the new one.
+        old.attach(devices("new"), location="New site", panel=None)
+        kept.request("GET", "/api/v1/safetymonitor/0/description")
+        assert json.loads(kept.getresponse().read())["Value"] == "new"
+        # A new server: clients stay connected, and the old one's connections are closed.
+        new = AlpacaServer(devices("new"), host="127.0.0.1", port=0, discovery=False, connected=old.connected_flags())
+    finally:
+        old.stop()
+    new.start()
+    try:
+        assert _value(new, "connected") is True and _value(new, "connected", device=1) is False
+        with pytest.raises((ConnectionError, http.client.HTTPException)):
+            kept.request("GET", "/api/v1/safetymonitor/0/issafe")
+            kept.getresponse().read()
+    finally:
+        kept.close()
+        new.stop()

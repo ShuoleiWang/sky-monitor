@@ -47,6 +47,24 @@ def is_loopback(address: str) -> bool:
     return ip.is_loopback or bool(mapped and mapped.is_loopback)
 
 
+def names_this_computer(host: str) -> bool:
+    """Whether a request's Host header names this computer: a page that reached the panel
+    through a domain of its own (DNS rebinding) does not. Browsers always send one."""
+
+    name = host.strip().lower()
+    if not name:
+        return True
+    if name.startswith("["):
+        name = name[1 : name.find("]")] if "]" in name else name[1:]
+    elif name.count(":") == 1:
+        name = name.split(":", 1)[0]
+    try:
+        return ipaddress.ip_address(name).is_loopback
+    except ValueError:
+        pass
+    return name in ("localhost", socket.gethostname().lower()) or name.endswith(".localhost")
+
+
 @dataclass(frozen=True)
 class SafetyDevice:
     name: str
@@ -73,6 +91,7 @@ class AlpacaServer:
         location: str = "",
         panel: ControlPanel | None = None,
         alpaca_remote: bool | None = None,
+        connected: Sequence[bool] = (),
     ) -> None:
         self._devices = tuple(devices)
         self._panel = panel
@@ -81,7 +100,12 @@ class AlpacaServer:
         self._alpaca_remote = (
             (not is_loopback(host) and host != "localhost") if alpaca_remote is None else alpaca_remote
         )
-        self._connected = [False] * len(self._devices)
+        # What clients connected to, kept when a server takes over from another.
+        self._connected = [bool(flag) for flag in connected] if len(connected) == len(self._devices) else []
+        self._connected = self._connected or [False] * len(self._devices)
+        self._binding = (host, port, discovery, self._alpaca_remote)
+        # Client connections that are open, closed at stop() so that none outlives the server.
+        self._open: set[socket.socket] = set()
         self._location = location
         self._lock = threading.Lock()
         self._transaction = 0
@@ -91,6 +115,25 @@ class AlpacaServer:
         self._local_only = not self._alpaca_remote
         self._http = _HttpServer((host, port), self._handler())
         self._discovery = self._open_discovery(discovery_port) if discovery else None
+
+    def serves(self, host: str, port: int, *, discovery: bool, alpaca_remote: bool) -> bool:
+        """Whether this server listens as one built with these arguments would."""
+
+        return self._binding == (host, port, discovery, alpaca_remote)
+
+    def attach(self, devices: Sequence[SafetyDevice], *, location: str, panel: ControlPanel | None) -> None:
+        """Answer for a new monitor from now on; what clients connected to stays connected."""
+
+        if len(devices) != len(self._devices):
+            raise ValueError("a server keeps its number of devices")
+        with self._lock:
+            self._devices = tuple(devices)
+            self._location = location
+            self._panel = panel
+
+    def connected_flags(self) -> list[bool]:
+        with self._lock:
+            return list(self._connected)
 
     def any_connected(self) -> bool:
         """Whether some client (N.I.N.A., a dome driver) has connected to one of the devices."""
@@ -120,6 +163,14 @@ class AlpacaServer:
         if self._threads:
             self._http.shutdown()
         self._http.server_close()
+        # Kept-alive connections would go on reaching this server: clients connect again.
+        with self._lock:
+            connections = list(self._open)
+        for connection in connections:
+            try:
+                connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
         for thread in self._threads:
             thread.join(timeout=2.0)
         self._threads.clear()
@@ -169,6 +220,16 @@ class AlpacaServer:
             server_version = "SkyMonitor"
             # An idle keep-alive connection gives its thread back.
             timeout = 30
+
+            def setup(self) -> None:
+                super().setup()
+                with server._lock:
+                    server._open.add(self.connection)
+
+            def finish(self) -> None:
+                with server._lock:
+                    server._open.discard(self.connection)
+                super().finish()
 
             def do_GET(self) -> None:
                 server._serve(self, "GET")
@@ -226,6 +287,9 @@ class AlpacaServer:
             return False
 
     def _serve(self, request: BaseHTTPRequestHandler, method: str) -> None:
+        if self._stop.is_set():
+            request.close_connection = True
+            return self._refuse(request, 503, "starting over; connect again")
         split = urlsplit(request.path)
         path = split.path.rstrip("/").lower()
         raw = b""
@@ -242,8 +306,12 @@ class AlpacaServer:
         client = str(request.client_address[0])
         if alpaca_path and not self._alpaca_remote and not is_loopback(client):
             return self._refuse(request, 403, "the safety devices serve this computer only")
-        if self._panel is not None and not alpaca_path:
-            if self._panel.handle(request, method, request.path, raw, client=client):
+        if alpaca_path and method != "GET" and is_loopback(client):
+            if not names_this_computer(str(request.headers.get("Host") or "")):
+                return self._refuse(request, 403, "connect through 127.0.0.1 or localhost")
+        panel = self._panel
+        if panel is not None and not alpaca_path:
+            if panel.handle(request, method, request.path, raw, client=client):
                 return
         if method == "POST":
             return self._refuse(request, 404 if not alpaca_path else 400, "unknown address")

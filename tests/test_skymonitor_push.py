@@ -253,3 +253,31 @@ def test_the_push_token_is_set_on_the_page_without_a_restart(tmp_path) -> None:
     assert (stored.enabled, stored.token) == (False, "")
     assert post("/api/push", {"token": "has space"}).status == 400
     monitor.close()
+
+
+def test_a_camera_without_pictures_for_half_an_hour_is_reported_and_so_is_its_return(tmp_path) -> None:
+    monitor, clock, camera, mail, pushed = _monitor(tmp_path, '[push]\nenabled = true\ntoken = "SPT_x"\n')
+    camera.failure = "NO_FRAMES"
+
+    _minutes(monitor, clock, 30)
+    time.sleep(0.2)
+    reported_early = list(pushed.sent)
+    _minutes(monitor, clock, 10)
+    pushed.wait(1)
+    camera.failure = None
+    _minutes(monitor, clock, 2)
+    pushed.wait(2)
+
+    assert reported_early == []
+    assert [subject for subject, _ in pushed.sent] == ["Test site：相机 sky 没有画面", "Test site：相机 sky 恢复了"]
+    assert "30 分钟" in pushed.sent[0][1] and "NO_FRAMES" in pushed.sent[0][1]
+    monitor.close()
+
+    quiet, clock, camera, _, pushed = _monitor(
+        tmp_path, '[push]\nenabled = true\ntoken = "SPT_x"\n[reminders]\non_camera_lost = false\n'
+    )
+    camera.failure = "NO_FRAMES"
+    _minutes(quiet, clock, 40)
+    time.sleep(0.2)
+    assert pushed.sent == []
+    quiet.close()

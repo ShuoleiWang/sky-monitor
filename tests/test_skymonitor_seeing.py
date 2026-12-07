@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -13,7 +15,7 @@ import pytest
 from skymonitor import fitsio, seeing
 from skymonitor.cli import main
 from skymonitor.config import SeeingConfig, load_config
-from skymonitor.seeinglog import SeeingLog
+from skymonitor.seeinglog import SeeingLog, _Worker, measure_path
 from skymonitor.service import Monitor, SafetyHolder
 from skymonitor.synthetic import SkyScene
 from skymonitor.web import ControlPanel
@@ -283,3 +285,52 @@ def test_the_command_line_measures_frames(tmp_path, capsys, monkeypatch) -> None
     assert main(["seeing", "--config", str(path), "--backfill", str(tmp_path / "images")]) == 0
     assert main(["seeing", "--config", str(path)]) == 0
     assert "2026-10-06" in capsys.readouterr().out
+
+
+def test_the_measuring_process_is_stopped_when_it_hangs() -> None:
+    worker = _Worker(math.sqrt)
+    try:
+        assert worker.call((16.0,), 60.0) == 4.0
+        with pytest.raises(RuntimeError, match="ValueError"):
+            worker.call((-1.0,), 60.0)
+    finally:
+        worker.stop()
+    hung = _Worker(time.sleep)
+    with pytest.raises(TimeoutError):
+        hung.call((600.0,), 0.5)
+    hung.stop()
+
+    assert not worker.alive() and not hung.alive()
+
+
+def test_a_frame_sharper_than_the_optics_gets_no_seeing(tmp_path) -> None:
+    frame = write_fits(tmp_path / "light.fits", render())
+
+    record = measure_path(str(frame), 20.0, 25.0)
+
+    assert record["error"] == "below the optics' floor" and "seeing" not in record
+
+
+def test_old_nights_are_archived_and_a_damaged_log_is_read(tmp_path) -> None:
+    folder = tmp_path / "data" / "seeing"
+    folder.mkdir(parents=True)
+    nights = [f"2026-{1 + day // 28:02d}-{1 + day % 28:02d}" for day in range(125)]
+    lines = [
+        json.dumps({"file": f"n{day}.fits", "night": night, "at": f"{night}T15:00:00+00:00", "seeing": 2.0})
+        for day, night in enumerate(nights)
+    ]
+    damaged = ["� broken", "[1, 2]", json.dumps({"night": nights[-1], "seeing": "abc", "dimm": 1, "fwhm": 1})]
+    (folder / "frames.jsonl").write_bytes(
+        "\n".join(lines + damaged).encode("utf-8").replace(b"\xef\xbf\xbd", b"\xff") + b"\n"
+    )
+    now = [START]
+
+    log, images = _log(tmp_path, now)
+
+    assert {record["night"] for record in log.records()} == set(nights[5:])
+    assert len((folder / "frames-archive.jsonl").read_text(encoding="utf-8").splitlines()) == 7
+    assert log.nights(count=3)[-1]["night"] == nights[-1] and log.status_block()["last"] is not None
+    # A backfill measures neither the archived frames nor the kept ones again.
+    _place(images, "n0.fits", START - 300 * 86400)
+    _place(images, "new.fits", START - 300 * 86400)
+    assert log.scan(everything=True) == 1

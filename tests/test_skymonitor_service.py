@@ -206,6 +206,9 @@ def test_daylight_is_not_safe_and_the_cameras_are_left_alone(tmp_path) -> None:
     assert status["cameras"][0]["reason"] == "DAYLIGHT"
     assert "Not dark: the Sun is at +5" in status["message"]
     assert camera.looks == 0
+    # By day the monitor looks every five minutes; its answer stays fresh until the next look.
+    valid = datetime.fromisoformat(status["validUntil"]) - datetime.fromisoformat(status["updatedAt"])
+    assert valid > timedelta(seconds=300)
     monitor.close()
 
 
@@ -279,7 +282,7 @@ def test_settings_are_read_strictly(tmp_path) -> None:
     assert "cloudy_coverage must be below clear_coverage" in refused(
         analysis={"clear_coverage": 0.5, "cloudy_coverage": 0.6}
     )
-    assert "camera: at least one" in refused(camera=[])
+    assert parse_config(_settings(tmp_path, camera=[]), path).cameras == ()  # set up later on the page
     assert "camera[0].type: expected one of" in refused(camera=[{"name": "a", "type": "webcam", "url": "x"}])
     assert "camera[0].url: a snapshot address" in refused(camera=[{"name": "a", "type": "snapshot", "url": "ftp://x"}])
     assert "camera[0].name" in refused(camera=[{"name": "a b", "type": "file", "path": "x"}])
@@ -315,3 +318,17 @@ def test_camera_settings_override_the_common_ones(tmp_path, monkeypatch) -> None
     assert allsky.region.circle == (0.5, 0.5, 0.48)
     assert config.output.directory == (tmp_path / "data").resolve()
     assert config.decision.open_after_seconds == 120.0
+
+
+def test_a_monitor_without_cameras_says_so_until_one_is_added(tmp_path) -> None:
+    clock = Clock()
+    monitor, holder = _monitor(tmp_path, clock, {}, camera=[])
+
+    status = monitor.cycle()
+
+    assert (status["safe"], status["reason"]) == (False, "NOT_SET_UP") and not holder.roof_may_open()
+    # Not out of date while it waits for a camera; out of date at once when stopped.
+    assert datetime.fromisoformat(status["validUntil"]) > datetime.fromisoformat(status["updatedAt"])
+    monitor.close()
+    stopped = json.loads((tmp_path / "data" / "status.json").read_text(encoding="utf-8"))
+    assert stopped["reason"] == "STOPPED" and stopped["validUntil"] == stopped["updatedAt"]

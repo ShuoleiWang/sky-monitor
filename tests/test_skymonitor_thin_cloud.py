@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from datetime import timedelta
 
@@ -7,7 +8,7 @@ import pytest
 
 from skymonitor.analysis import AnalysisParams, CameraAnalyzer, Verdict
 from skymonitor.config import load_config
-from skymonitor.service import Monitor, SafetyHolder
+from skymonitor.service import Monitor, SafetyHolder, sky_quality
 from skymonitor.skyref import SkyReference
 from skymonitor.synthetic import SkyScene
 from skymonitor_helpers import NIGHT, Clock, SkySource, sky_burst
@@ -42,15 +43,23 @@ def test_a_reference_too_small_to_judge_by_is_ignored() -> None:
     assert few.transparency is None
 
 
-def test_one_poor_look_does_not_flip_the_verdict() -> None:
-    scene = SkyScene()
-    analyzer = CameraAnalyzer(PARAMS)
-    looks = [analyzer.assess(sky_burst(scene, minute), expected_stars=450) for minute in range(4)]
-    dim = analyzer.assess(sky_burst(SkyScene(stars=120), 4), expected_stars=450)
+def test_one_poor_look_does_not_flip_the_verdict_but_a_cloudy_one_does() -> None:
+    def after_clear_looks(last: SkyScene):
+        analyzer = CameraAnalyzer(PARAMS)
+        looks = [analyzer.assess(sky_burst(SkyScene(), minute), expected_stars=450) for minute in range(4)]
+        assert looks[-1].verdict is Verdict.CLEAR
+        return analyzer.assess(sky_burst(last, 4), expected_stars=450)
 
-    assert looks[-1].verdict is Verdict.CLEAR
-    # The median of the last three looks still holds two clear ones.
-    assert dim.transparency > 0.7
+    # More noise hides the faint stars of the same field.
+    poor, cloudy = after_clear_looks(SkyScene(noise=0.06)), after_clear_looks(SkyScene(noise=0.1))
+
+    # The median of the last three looks still holds two clear ones ...
+    assert 0.4 * 450 < poor.star_count < 0.7 * 450
+    assert poor.verdict is Verdict.CLEAR and poor.transparency > 0.7
+    # ... but a look that is cloudy on its own counts at once.
+    assert cloudy.star_count < 0.4 * 450
+    assert (cloudy.verdict, cloudy.reason) == (Verdict.CLOUDY, "FEW_STARS")
+    assert cloudy.transparency == pytest.approx(cloudy.star_count / 450)
 
 
 SETTINGS = """language = "zh"
@@ -73,31 +82,69 @@ directory = "data"
 """
 
 
-def test_the_monitor_keeps_the_roof_closed_under_thin_cloud(tmp_path) -> None:
+def _night_with_reference(tmp_path, stars: int) -> tuple[list[dict], SkyReference]:
+    """Nine looks at the synthetic sky (about 330 stars) after two nights that showed ``stars``."""
+
     path = tmp_path / "sky-monitor.toml"
     path.write_text(SETTINGS, encoding="utf-8")
     config = load_config(path)
-    # Two earlier nights showed 700 stars at this sidereal time.
-    reference = SkyReference(100.03, config.output.directory / "state" / "sky.reference.json")
+    stored = config.output.directory / "state" / "sky.reference.json"
+    reference = SkyReference(100.03, stored)
     for night in (1, 2):
         start = NIGHT - timedelta(days=night) + timedelta(minutes=3.9344 * night)
         for minute in range(-30, 40):
-            reference.add(start + timedelta(minutes=minute), f"10-0{6 - night}", 700)
+            reference.add(start + timedelta(minutes=minute), f"10-0{6 - night}", stars)
     reference.save()
     clock = Clock()
     monitor = Monitor(config, sources={"sky": SkySource(SkyScene(), clock)}, clock=clock, holder=SafetyHolder())
-
     statuses = []
     for _ in range(9):
         statuses.append(monitor.cycle())
         clock.advance(60)
+    monitor.close()
+    learned = SkyReference(100.03, stored)
+    learned.restore()
+    return statuses, learned
+
+
+def test_the_monitor_keeps_the_roof_closed_under_thin_cloud(tmp_path) -> None:
+    statuses, learned = _night_with_reference(tmp_path, 700)
 
     last = statuses[-1]
     camera = last["cameras"][0]
     assert camera["reason"] == "THIN_CLOUD" and camera["expectedStars"] == 700
-    assert not last["safe"] and last["coverage"] == pytest.approx(camera["transparency"], abs=0.01)
+    # Standard tolerance: transparency 0.65 and 0.35 sit where coverage 0.70 and 0.40 do.
+    assert camera["quality"] == pytest.approx(camera["transparency"] + 0.05, abs=0.002)
+    assert not last["safe"] and last["coverage"] == camera["quality"]
     assert last["message"].startswith("有薄云：星光只有晴夜的")
-    monitor.close()
     # Dark looks of this night taught the reference too.
-    learned = SkyReference(100.03, config.output.directory / "state" / "sky.reference.json")
-    assert learned.restore() and learned.nights() == 3
+    assert learned.nights() == 3
+
+
+def test_a_clear_sky_just_above_the_thin_cloud_threshold_opens_the_roof(tmp_path) -> None:
+    statuses, _ = _night_with_reference(tmp_path, 480)
+
+    judged = [status["cameras"][0] for status in statuses if status["cameras"][0]["verdict"] != "UNKNOWN"]
+    assert judged and all(camera["reason"] == "CLEAR" for camera in judged)
+    assert all(0.65 <= camera["transparency"] < 0.70 for camera in judged)
+    assert statuses[-1]["safe"]
+
+
+def test_damaged_history_does_not_stop_the_monitor(tmp_path) -> None:
+    path = tmp_path / "sky-monitor.toml"
+    path.write_text(SETTINGS, encoding="utf-8")
+    config = load_config(path)
+    history = config.output.directory / "history"
+    history.mkdir(parents=True)
+    look = {"name": "sky", "verdict": "CLEAR", "starCount": 400}
+    good = {"updatedAt": "2026-10-06T14:40:00+00:00", "coverage": 0.8, "cameras": [look]}
+    lines = [b"\xff\xfe", b"[1]", b'{"cameras": 5}', json.dumps({"updatedAt": 3, "cameras": [look]}).encode()]
+    (history / "2026-10-06.jsonl").write_bytes(b"\n".join([*lines, json.dumps(good).encode()]) + b"\n")
+    clock = Clock()
+
+    monitor = Monitor(config, sources={"sky": SkySource(SkyScene(), clock)}, clock=clock, holder=SafetyHolder())
+    status = monitor.cycle()
+    monitor.close()
+
+    assert status["cameras"][0]["reason"] == "CONFIRMING"
+    assert sky_quality(history, NIGHT) == 0.8

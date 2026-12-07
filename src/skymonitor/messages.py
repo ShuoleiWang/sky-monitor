@@ -24,6 +24,7 @@ _SITE = {
         "NO_DATA": "No usable camera data: keep the roof closed. {cameras}",
         "STARTING": "Getting ready; the roof stays closed meanwhile. {cameras}",
         "STOPPED": "The monitor is not running: keep the roof closed.",
+        "NOT_SET_UP": "No camera is set up yet: add one under Settings on this page.",
         "MONITOR_ERROR": "The monitor failed in this cycle: keep the roof closed.",
         "ROOF_OPENED": "The roof is marked open: no more watching or mail tonight (cancel the mark to resume).",
         "RAIN_FORECAST": "The sky is good, but rain is forecast within {rain} h: the roof stays closed. {cameras}",
@@ -44,6 +45,7 @@ _SITE = {
         "NO_DATA": "没有可用的相机数据：不要开顶。{cameras}",
         "STARTING": "正在准备，期间不开顶。{cameras}",
         "STOPPED": "监测程序未运行：不要开顶。",
+        "NOT_SET_UP": "还没有设置相机：请在本页的“设置”里添加相机。",
         "MONITOR_ERROR": "本轮监测出错：不要开顶。",
         "ROOF_OPENED": "已标记开顶：今晚不再监测，也不再发邮件（点“取消已开顶”可恢复）。",
         "RAIN_FORECAST": "天空已达标，但预报 {rain} 小时内有雨，先不开顶。{cameras}",
@@ -174,6 +176,12 @@ _EMAIL = {
         "lost": ("{site}: the sky is no longer clear enough", "{message}\n\nTime: {time}\n{link}"),
         "test": ("test mail", "The mail settings of Sky Monitor work.\n{link}"),
         "testPush": ("test push", "The WeChat push of Sky Monitor works.\n{link}"),
+        "cameraLost": (
+            "{site}: no picture from {cameras}",
+            "{cameras} has delivered no usable picture for {minutes} min ({reason}{detail}). While no camera"
+            ' sees the sky, the roof\'s answer stays "closed".\n\nTime: {time}\n{link}',
+        ),
+        "cameraBack": ("{site}: {cameras} is back", "{cameras} delivers pictures again.\n\nTime: {time}\n{link}"),
         "link": "Status page with the 'Read' and 'Roof opened' buttons: {url}",
     },
     "zh": {
@@ -184,13 +192,21 @@ _EMAIL = {
         "lost": ("{site}：天空不再满足开顶条件", "{message}\n\n时间：{time}\n{link}"),
         "test": ("测试邮件", "Sky Monitor 的邮件设置正常。\n{link}"),
         "testPush": ("测试推送", "Sky Monitor 的微信推送设置正常。\n{link}"),
+        "cameraLost": (
+            "{site}：相机 {cameras} 没有画面",
+            "相机 {cameras} 已经 {minutes} 分钟没有可用的画面（{reason}{detail}）。相机看不到天空期间，"
+            "开顶判断一直是“不要开顶”。\n\n时间：{time}\n{link}",
+        ),
+        "cameraBack": ("{site}：相机 {cameras} 恢复了", "相机 {cameras} 又有画面了。\n\n时间：{time}\n{link}"),
         "link": "状态页（“已读”和“已开顶”按钮）：{url}",
     },
 }
 
 
-def email_text(kind: str, status: Mapping[str, object], language: str, url: str = "") -> tuple[str, str]:
-    """Subject and body of the mail of ``kind`` ("clear", "lost" or "test")."""
+def email_text(
+    kind: str, status: Mapping[str, object], language: str, url: str = "", **fields: object
+) -> tuple[str, str]:
+    """Subject and body of the reminder of ``kind`` ("clear", "lost", "cameraLost", ...); ``fields`` fill its blanks."""
 
     texts = _EMAIL[language]
     subject, body = texts[kind]
@@ -201,5 +217,5 @@ def email_text(kind: str, status: Mapping[str, object], language: str, url: str 
         when = datetime.fromisoformat(when).astimezone().strftime("%Y-%m-%d %H:%M")
     except ValueError:
         pass
-    body = body.format(message=status.get("message", ""), time=when, link=link, site=site)
-    return subject.format(site=site), body.strip() + "\n"
+    body = body.format(message=status.get("message", ""), time=when, link=link, site=site, **fields)
+    return subject.format(site=site, **fields), body.strip() + "\n"

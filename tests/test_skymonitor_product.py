@@ -401,8 +401,8 @@ def test_the_control_page_shows_the_answer_and_takes_the_roof_mark(panel_server)
     _, _, cleared = _http(server, "POST", "/api/roof", {"opened": False})
     assert json.loads(cleared)["night"]["roofOpened"] is False
 
-    _, _, mailed = _http(server, "POST", "/api/email/test")
-    assert json.loads(mailed) == {"ok": True}
+    _, _, mailed = _http(server, "POST", "/api/notify/test")
+    assert json.loads(mailed) == {"ok": True, "results": {"mail": None}}
     assert outbox.sent[-1][0] == "测试邮件"
     _, _, read = _http(server, "POST", "/api/ack", {"acknowledged": True})
     assert json.loads(read)["night"]["acknowledged"] is True

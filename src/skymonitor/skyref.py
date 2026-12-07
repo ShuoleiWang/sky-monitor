@@ -9,7 +9,8 @@ The reference is learned from the monitor's own looks, without a calibration ste
 15-minute bin of local sidereal time each night contributes the median star count of its dark,
 moonless looks in that bin, and the reference is the second-highest of those nightly values over
 the last 30 nights (the highest while fewer than four nights saw the bin), so that one odd night
-does not set it.
+does not set it. Tonight never judges itself: a bin needs two other nights before it is used, so
+a hazy first night cannot become its own yardstick.
 """
 
 from __future__ import annotations
@@ -25,6 +26,8 @@ BIN_MINUTES = 15
 KEEP_NIGHTS = 30
 # Looks a night needs in a bin before its median counts.
 MIN_LOOKS = 5
+# Nights other than tonight that must have seen a bin before it judges thin cloud.
+MIN_NIGHTS = 2
 # Only fully dark, moonless looks teach the reference.
 DARK_SUN_DEG = -18.0
 
@@ -47,9 +50,11 @@ def teaches(sun_altitude_deg: float | None, moon_altitude_deg: float | None) -> 
 
 
 class SkyReference:
-    def __init__(self, longitude_deg: float, path: Path | None = None) -> None:
+    def __init__(self, longitude_deg: float, path: Path | None = None, camera: str = "") -> None:
         self._longitude = float(longitude_deg)
         self._path = path
+        # What the counts depend on (the camera's picture, cut and stacking); a change starts again.
+        self._camera = camera
         # bin -> night -> star counts of that night's looks in the bin
         self._bins: dict[int, dict[str, list[int]]] = {}
         self._changed = 0
@@ -74,21 +79,23 @@ class SkyReference:
             for night in [n for n in nights_in_bin if n not in keep]:
                 del nights_in_bin[night]
 
-    def _nightly(self, bin_: int) -> list[float]:
+    def _nightly(self, bin_: int, tonight: str | None = None) -> list[float]:
         values = []
-        for counts in self._bins.get(bin_, {}).values():
-            if len(counts) >= MIN_LOOKS:
+        for night, counts in self._bins.get(bin_, {}).items():
+            if night != tonight and len(counts) >= MIN_LOOKS:
                 ordered = sorted(counts)
                 values.append(float(ordered[len(ordered) // 2]))
         return sorted(values, reverse=True)
 
-    def expected(self, when: datetime) -> float | None:
-        """Stars a clear, dark, moonless sky shows at that sidereal time; None while not learned."""
+    def expected(self, when: datetime, tonight: str | None = None) -> float | None:
+        """Stars a clear, dark, moonless sky shows at that sidereal time, from nights other than
+        ``tonight``; None while fewer than ``MIN_NIGHTS`` of them saw it or a neighbouring bin."""
 
         bin_ = self._bin(when)
-        for candidate in (bin_, (bin_ - 1) % (24 * 60 // BIN_MINUTES), (bin_ + 1) % (24 * 60 // BIN_MINUTES)):
-            values = self._nightly(candidate)
-            if values:
+        bins = 24 * 60 // BIN_MINUTES
+        for candidate in (bin_, (bin_ - 1) % bins, (bin_ + 1) % bins):
+            values = self._nightly(candidate, tonight)
+            if len(values) >= MIN_NIGHTS:
                 return values[1] if len(values) >= 4 else values[0]
         return None
 
@@ -98,26 +105,40 @@ class SkyReference:
     def coverage_hours(self) -> float:
         """How much of the sidereal day the reference already knows."""
 
-        return sum(1 for b in self._bins if self._nightly(b)) * BIN_MINUTES / 60.0
+        return sum(1 for b in self._bins if len(self._nightly(b)) >= MIN_NIGHTS) * BIN_MINUTES / 60.0
+
+    def clear(self) -> None:
+        """Forget everything learned."""
+
+        self._bins = {}
+        self._changed += 1
 
     def learn_from_history(self, entries: Iterable[Mapping[str, object]], camera: str, night_of) -> int:
         """Rebuild from the monitor's history; returns the looks that taught it."""
 
         taught = 0
         for entry in entries:
-            cameras = entry.get("cameras") or []
+            if not isinstance(entry, Mapping):
+                continue
+            cameras = entry.get("cameras")
+            if not isinstance(cameras, list):
+                continue
             look = next((c for c in cameras if isinstance(c, Mapping) and c.get("name") == camera), None)
-            if not look or look.get("verdict") in (None, "UNKNOWN") or look.get("starCount") is None:
+            if not look or look.get("verdict") in (None, "UNKNOWN"):
                 continue
-            sun = (entry.get("sun") or {}).get("altitudeDeg") if isinstance(entry.get("sun"), Mapping) else None
-            moon = (entry.get("moon") or {}).get("altitudeDeg") if isinstance(entry.get("moon"), Mapping) else None
-            if not teaches(sun, moon):
-                continue
+            sun, moon = entry.get("sun"), entry.get("moon")
+            sun = sun.get("altitudeDeg") if isinstance(sun, Mapping) else None
+            moon = moon.get("altitudeDeg") if isinstance(moon, Mapping) else None
             try:
+                if not teaches(sun, moon):
+                    continue
+                stars = look["starCount"]
                 when = datetime.fromisoformat(str(entry["updatedAt"]).replace("Z", "+00:00"))
-            except (KeyError, ValueError):
+                if isinstance(stars, bool) or not isinstance(stars, int) or when.tzinfo is None:
+                    continue
+            except (KeyError, ValueError, TypeError):
                 continue
-            self.add(when, night_of(when), int(look["starCount"]))
+            self.add(when, night_of(when), stars)
             taught += 1
         return taught
 
@@ -126,25 +147,37 @@ class SkyReference:
             return
         self._path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self._path.with_name(self._path.name + ".tmp")
-        payload = {"binMinutes": BIN_MINUTES, "bins": {str(b): nights for b, nights in self._bins.items()}}
+        payload = {
+            "binMinutes": BIN_MINUTES,
+            "camera": self._camera,
+            "bins": {str(b): nights for b, nights in self._bins.items()},
+        }
         temporary.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
         os.replace(temporary, self._path)
         self._changed = 0
 
-    def restore(self) -> bool:
+    def restore(self) -> str:
+        """Read what was kept: "kept"; "changed" when it was learned for another camera setup (the
+        reference then starts empty); "none" when there is nothing readable."""
+
         if self._path is None:
-            return False
+            return "none"
         try:
-            stored = json.loads(self._path.read_text(encoding="utf-8"))
+            stored = json.loads(self._path.read_text(encoding="utf-8", errors="replace"))
             if stored.get("binMinutes") != BIN_MINUTES:
-                return False
+                return "none"
+            # A reference kept without a setup (before setups were recorded) is taken as this one.
+            if stored.get("camera") and self._camera and stored["camera"] != self._camera:
+                self.clear()
+                return "changed"
             self._bins = {
                 int(b): {str(n): [int(v) for v in counts] for n, counts in nights.items()}
                 for b, nights in stored["bins"].items()
             }
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            return False
-        return True
+            self._bins = {}
+            return "none"
+        return "kept"
 
 
 def twilight_factor(sun_altitude_deg: float | None) -> float:
@@ -157,17 +190,3 @@ def twilight_factor(sun_altitude_deg: float | None) -> float:
     if sun_altitude_deg is None:
         return 1.0
     return 1.0 / (1.0 + math.exp((sun_altitude_deg + 12.3) / 0.9))
-
-
-def transparency(stars: float, expected: float | None, moon_factor: float = 1.0) -> float | None:
-    """Stars seen over stars expected, at most 1; None without a reference."""
-
-    if not expected or expected <= 0 or moon_factor <= 0:
-        return None
-    return min(1.0, max(0.0, float(stars) / (expected * moon_factor)))
-
-
-def star_magnitude_loss(ratio: float, slope: float = 0.35) -> float:
-    """Approximate dimming in magnitudes that removes this share of the stars (counts grow 10^(slope·m))."""
-
-    return math.inf if ratio <= 0 else -math.log10(min(ratio, 1.0)) / slope

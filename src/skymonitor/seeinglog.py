@@ -7,7 +7,8 @@ than twelve hours before the monitor started are left alone (``sky-monitor seein
 priority, so a slow frame never delays a look at the sky, and nothing here can change
 the roof's answer.
 
-Each light frame becomes one line of ``seeing/frames.jsonl``. A night's seeing is the
+Each light frame becomes one line of ``seeing/frames.jsonl``; once a day the lines of all but
+the last 120 nights move to ``seeing/frames-archive.jsonl``. A night's seeing is the
 median over its frames that count: a filter from ``[seeing] filters``, enough stars, no
 coherent stretch (trailing, wind), the sky clear by this monitor's own cameras at the
 time, and starlight within half of the night's best for that target and filter.
@@ -24,9 +25,7 @@ import threading
 import time
 from collections import defaultdict
 from collections.abc import Callable, Mapping
-from concurrent.futures import ProcessPoolExecutor
-from concurrent.futures import TimeoutError as FutureTimeout
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +37,9 @@ from .night import night_of
 
 LOG = logging.getLogger(__name__)
 FRAMES = "frames.jsonl"
+ARCHIVE = "frames-archive.jsonl"
+# Nights kept in the frames file; older ones are archived.
+KEEP_NIGHTS = 120
 SETTLE_SECONDS = 10.0
 LOOKBACK_HOURS = 12.0
 MEASURE_TIMEOUT_SECONDS = 300.0
@@ -85,6 +87,10 @@ def measure_path(path: str, optics_arcsec: float, outer_scale_m: float) -> dict[
     floor = instrument.floor(wavelength, optics_arcsec)
     record.update(wavelengthNm=wavelength, floor=round(floor, 3))
     if record["airmass"] is not None:
+        if measured.minor <= floor:
+            # Sharper than the optics allow: the plate scale or the optics' blur is set wrong.
+            record["error"] = "below the optics' floor"
+            return record
         value = seeing.zenith_seeing(measured.minor, floor, record["airmass"], wavelength)
         record["seeing"] = round(value, 3)
         record["dimm"] = round(seeing.dimm_equivalent(value, outer_scale_m), 3)
@@ -113,6 +119,12 @@ def _number(value: object) -> float | None:
     return number if math.isfinite(number) else None
 
 
+def _group(record: Mapping[str, Any]) -> tuple[str, str, str]:
+    """A night's frames of one target through one filter."""
+
+    return str(record.get("night")), str(record.get("object")), str(record.get("filter"))
+
+
 def _lower_priority() -> None:
     os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
     try:
@@ -125,6 +137,59 @@ def _lower_priority() -> None:
             os.nice(10)
     except (OSError, AttributeError):
         pass
+
+
+def _serve(connection: Any, function: Callable[..., Any]) -> None:
+    """The measuring process: arguments in, ("ok", result) or ("error", text) out, until the pipe closes."""
+
+    _lower_priority()
+    while True:
+        try:
+            arguments = connection.recv()
+        except (EOFError, OSError):
+            return
+        try:
+            answer: tuple[str, Any] = ("ok", function(*arguments))
+        except Exception as error:
+            answer = ("error", f"{type(error).__name__}: {error}")
+        try:
+            connection.send(answer)
+        except OSError:
+            return
+
+
+class _Worker:
+    """A process of its own that runs ``function``; one that hangs is stopped outright."""
+
+    def __init__(self, function: Callable[..., Any]) -> None:
+        context = multiprocessing.get_context("spawn")
+        self._connection, child = context.Pipe()
+        self._process = context.Process(target=_serve, args=(child, function), name="seeing", daemon=True)
+        self._process.start()
+        child.close()
+
+    def call(self, arguments: tuple[Any, ...], timeout: float) -> Any:
+        """The result; TimeoutError when it takes longer, RuntimeError when the function fails,
+        EOFError or OSError when the process is gone."""
+
+        self._connection.send(arguments)
+        if not self._connection.poll(timeout):
+            raise TimeoutError
+        kind, value = self._connection.recv()
+        if kind == "error":
+            raise RuntimeError(value)
+        return value
+
+    def alive(self) -> bool:
+        return self._process.is_alive()
+
+    def stop(self) -> None:
+        self._process.terminate()
+        self._process.join(2.0)
+        if self._process.is_alive():
+            self._process.kill()
+            self._process.join(1.0)
+        self._connection.close()
 
 
 class SeeingLog:
@@ -152,18 +217,27 @@ class SeeingLog:
         self._cutoff = clock() - LOOKBACK_HOURS * 3600.0
         self._seen: dict[str, tuple[int, float]] = {}
         self._skipped: set[str] = set()
+        # Frames older than the cutoff: left to the backfill, and not looked at again.
+        self._old: set[str] = set()
         self._failures: dict[str, int] = {}
-        self._pool: ProcessPoolExecutor | None = None
+        self._worker_lock = threading.Lock()
+        self._worker: _Worker | None = None
+        self._closed = False
         self._cache: tuple[int, list[dict[str, Any]]] = (-1, [])
-        self._done = {str(record.get("file")) for record in self.records()}
+        self._archive()
+        self._done = {str(record.get("file")) for record in self.records()} | self._archived()
 
     # --- the watch -------------------------------------------------------------------
 
     def run(self, stop: threading.Event) -> None:
         LOG.info("seeing log: watching %s", self._settings.images)
+        archived_on = date.today()
         try:
-            while not stop.is_set():
+            while not stop.is_set() and not self._closed:
                 try:
+                    if date.today() != archived_on:
+                        archived_on = date.today()
+                        self._archive()
                     self.scan()
                 except Exception:  # the log must never stop the monitor
                     LOG.exception("seeing log: scan failed")
@@ -188,13 +262,14 @@ class SeeingLog:
                     continue
                 path = os.path.join(directory, name)
                 key = self._key(path)
-                if key in self._done or key in self._skipped:
+                if key in self._done or key in self._skipped or (key in self._old and not everything):
                     continue
                 try:
                     status = os.stat(path)
                 except OSError:
                     continue
                 if not everything and status.st_mtime <= self._cutoff:
+                    self._old.add(key)
                     continue
                 found.append((status.st_mtime, status.st_size, path))
         ready: list[str] = []
@@ -207,6 +282,8 @@ class SeeingLog:
         self._seen = seen
         recorded = 0
         for path in ready:
+            if self._closed:
+                break
             record = self._measure(path)
             key = self._key(path)
             if record is None:
@@ -238,22 +315,32 @@ class SeeingLog:
 
     def _measure(self, path: str) -> dict[str, Any] | None:
         arguments = (path, self._settings.optics_arcsec, self._settings.outer_scale_m)
-        try:
-            if self._inline:
+        if self._inline:
+            try:
                 return measure_path(*arguments)
-            if self._pool is None:
+            except Exception as error:  # an unreadable or half-written file
+                LOG.warning("seeing log: %s: %s", path, error)
+                return None
+        with self._worker_lock:
+            if self._closed:
+                return None
+            if self._worker is None:
                 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
-                self._pool = ProcessPoolExecutor(
-                    max_workers=1, mp_context=multiprocessing.get_context("spawn"), initializer=_lower_priority
-                )
-            return self._pool.submit(measure_path, *arguments).result(timeout=MEASURE_TIMEOUT_SECONDS)
-        except FutureTimeout:
+                self._worker = _Worker(measure_path)
+            worker = self._worker
+        try:
+            return worker.call(arguments, MEASURE_TIMEOUT_SECONDS)
+        except TimeoutError:
             LOG.warning("seeing log: %s took too long; the worker is restarted", path)
-            self.close()
+            self._stop_worker()
             return {"error": "timeout", "at": datetime.fromtimestamp(os.path.getmtime(path), UTC).isoformat()}
-        except Exception as error:  # an unreadable or half-written file, a dead worker
+        except RuntimeError as error:  # an unreadable or half-written file
             LOG.warning("seeing log: %s: %s", path, error)
-            self.close()
+            return None
+        except (EOFError, OSError) as error:  # the worker died, or close() stopped it
+            if not self._closed:
+                LOG.warning("seeing log: %s: the worker stopped (%s)", path, type(error).__name__)
+            self._stop_worker()
             return None
 
     def _append(self, record: Mapping[str, Any]) -> None:
@@ -261,10 +348,66 @@ class SeeingLog:
         with self._lock, self._frames.open("a", encoding="utf-8") as stream:
             stream.write(line + "\n")
 
+    def _stop_worker(self) -> None:
+        with self._worker_lock:
+            worker, self._worker = self._worker, None
+        if worker is not None:
+            worker.stop()
+
     def close(self) -> None:
-        pool, self._pool = self._pool, None
-        if pool is not None:
-            pool.shutdown(wait=False, cancel_futures=True)
+        """Stop measuring for good; a frame being measured is given up."""
+
+        self._closed = True
+        self._stop_worker()
+
+    def _archive(self) -> None:
+        """Move the lines of all but the last ``KEEP_NIGHTS`` nights to the archive file, so that
+        the log read for the page stays small; nothing is deleted."""
+
+        with self._lock:
+            try:
+                with self._frames.open(encoding="utf-8", errors="replace") as stream:
+                    lines = stream.readlines()
+            except OSError:
+                return
+            nights = []
+            for line in lines:
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    record = None
+                nights.append(str(record.get("night") or "") if isinstance(record, dict) else "")
+            known = sorted({night for night in nights if night})
+            if len(known) <= KEEP_NIGHTS:
+                return
+            cutoff = known[-KEEP_NIGHTS]
+            try:
+                with (self._directory / ARCHIVE).open("a", encoding="utf-8") as stream:
+                    stream.writelines(line for line, night in zip(lines, nights, strict=True) if night < cutoff)
+                temporary = self._frames.with_name(FRAMES + ".tmp")
+                kept = (line for line, night in zip(lines, nights, strict=True) if night >= cutoff)
+                temporary.write_text("".join(kept), encoding="utf-8")
+                os.replace(temporary, self._frames)
+            except OSError as error:
+                LOG.warning("seeing log: old nights not archived: %s", error)
+            self._cache = (-1, [])
+
+    def _archived(self) -> set[str]:
+        """The frames in the archive, so that a backfill does not measure them again."""
+
+        files: set[str] = set()
+        try:
+            with (self._directory / ARCHIVE).open(encoding="utf-8", errors="replace") as stream:
+                for line in stream:
+                    try:
+                        record = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(record, dict) and record.get("file"):
+                        files.add(str(record["file"]))
+        except OSError:
+            pass
+        return files
 
     # --- what the log says -----------------------------------------------------------
 
@@ -277,12 +420,17 @@ class SeeingLog:
             if self._cache[0] == stamp:
                 return self._cache[1]
             records = []
-            with self._frames.open(encoding="utf-8") as stream:
-                for line in stream:
-                    try:
-                        records.append(json.loads(line))
-                    except ValueError:
-                        continue
+            try:
+                with self._frames.open(encoding="utf-8", errors="replace") as stream:
+                    for line in stream:
+                        try:
+                            record = json.loads(line)
+                        except ValueError:
+                            continue
+                        if isinstance(record, dict):
+                            records.append(record)
+            except OSError:
+                return []
             self._cache = (stamp, records)
             return records
 
@@ -292,23 +440,23 @@ class SeeingLog:
         settings = self._settings
         fluxes: dict[tuple[str, str, str], list[float]] = defaultdict(list)
         for record in records:
-            if record.get("flux") is not None:
-                key = (str(record.get("night")), str(record.get("object")), str(record.get("filter")))
-                fluxes[key].append(float(record["flux"]))
+            flux = _number(record.get("flux"))
+            if flux is not None:
+                fluxes[_group(record)].append(flux)
         reference = {key: float(np.percentile(values, 80)) for key, values in fluxes.items()}
         wanted = tuple(name.upper() for name in settings.filters)
         flags = []
         for record in records:
             name = str(record.get("filter") or "").upper()
-            key = (str(record.get("night")), str(record.get("object")), str(record.get("filter")))
-            sky = record.get("sky")
+            sky = _number(record.get("sky"))
             flags.append(
-                record.get("seeing") is not None
+                all(_number(record.get(key)) is not None for key in ("seeing", "dimm", "fwhm"))
+                and isinstance(record.get("at"), str)
                 and (not wanted or any(name == w or name.startswith(w) for w in wanted))
-                and int(record.get("stars") or 0) >= settings.min_stars
-                and float(record.get("elongation") or 0.0) <= settings.max_elongation
-                and (sky is None or float(sky) >= settings.min_sky)
-                and float(record.get("flux") or 0.0) >= 0.5 * reference.get(key, 0.0)
+                and (_number(record.get("stars")) or 0.0) >= settings.min_stars
+                and (_number(record.get("elongation")) or 0.0) <= settings.max_elongation
+                and (sky is None or sky >= settings.min_sky)
+                and (_number(record.get("flux")) or 0.0) >= 0.5 * reference.get(_group(record), 0.0)
             )
         return flags
 
@@ -316,6 +464,8 @@ class SeeingLog:
         """A summary per night, the latest last."""
 
         records = self.records()
+        latest = set(sorted({str(record.get("night")) for record in records})[-count:])
+        records = [record for record in records if str(record.get("night")) in latest]
         flags = self.counts(records)
         by_night: dict[str, list[tuple[dict[str, Any], bool]]] = {}
         for record, used in zip(records, flags, strict=True):
@@ -326,13 +476,13 @@ class SeeingLog:
             used = [record for record, ok in entries if ok]
             summary: dict[str, Any] = {"night": night, "frames": len(entries), "used": len(used)}
             if used:
-                values = np.array([record["seeing"] for record in used])
+                values = np.array([_number(record["seeing"]) for record in used])
                 summary.update(
                     median=round(float(np.median(values)), 2),
                     p10=round(float(np.percentile(values, 10)), 2),
                     p90=round(float(np.percentile(values, 90)), 2),
-                    dimm=round(float(np.median([record["dimm"] for record in used])), 2),
-                    fwhm=round(float(np.median([record["fwhm"] for record in used])), 2),
+                    dimm=round(float(np.median([_number(record["dimm"]) for record in used])), 2),
+                    fwhm=round(float(np.median([_number(record["fwhm"]) for record in used])), 2),
                     first=min(record["at"] for record in used),
                     last=max(record["at"] for record in used),
                     filters=sorted({str(record.get("filter")) for record in used}),

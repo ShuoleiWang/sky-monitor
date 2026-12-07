@@ -12,17 +12,19 @@ import json
 import re
 import threading
 import time
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlsplit
 
 from . import __version__
-from .alpaca import is_loopback
+from .alpaca import is_loopback, names_this_computer
 from .config import CONTROL_CODE, ConfigError, set_setting
-from .mail import EmailError
 from .push import SERVICES as PUSH_SERVICES
 from .push import PushError
+from .settings import apply_settings, probe_camera, read_settings, stored_camera
+from .settings_page import settings_page
 
 if TYPE_CHECKING:
     from .service import Monitor
@@ -84,15 +86,21 @@ _TEXTS = {
         "mailOk": "Mail sent.",
         "mailFailed": "Mail failed: ",
         "sending": "Sending…",
-        "settings": "Settings",
-        "restart": "restart the monitor after changing them",
+        "settings": "Settings file",
+        "restart": "hand edits apply after a restart",
+        "settingsButton": "Settings",
+        "setupTitle": "Set up Sky Monitor: add your camera",
+        "setupNote": "A few minutes: the camera's address, one look through it, and where its sky is.",
+        "setupButton": "Open Settings",
+        "setupRemote": "It is set up on the observatory computer.",
+        "pendingSettings": "New settings are saved and wait until the roof's answer is “closed” (software is reading the safety device).",
         "lanViewer": "Viewing over the network",
         "codeAsk": "Enter the control code",
         "codeWrong": "Wrong code; {n} tries left",
         "codeLocked": "Too many wrong codes; try again in {minutes} min",
         "localOnly": "The buttons work on the observatory computer only: no control code is set",
         "shareLan": "Computers on this network can open {url} (read-only)",
-        "shareLocal": 'Only this computer can open this page; set share = "lan" under [web] in the settings to let the network view it',
+        "shareLocal": "Only this computer can open this page; turn on sharing in Settings to let other computers on the network view it",
         "codeSet": "control code set",
         "codeUnset": "no control code: the buttons work on this computer only",
         "setCode": "Set control code",
@@ -194,14 +202,20 @@ _TEXTS = {
         "mailFailed": "发送失败：",
         "sending": "发送中…",
         "settings": "设置文件",
-        "restart": "修改后请重启程序",
+        "restart": "手动修改后需重启程序",
+        "settingsButton": "设置",
+        "setupTitle": "设置 Sky Monitor：添加你的相机",
+        "setupNote": "只需几分钟：填写相机地址，试拍一张，再画出天空在哪里。",
+        "setupButton": "打开设置",
+        "setupRemote": "需要在观测站的电脑上设置。",
+        "pendingSettings": "新设置已保存，等屋顶的判定为“关闭”后生效（有软件正在读取安全设备）。",
         "lanViewer": "局域网只读查看",
         "codeAsk": "请输入控制口令",
         "codeWrong": "口令不对，还可以再试 {n} 次",
         "codeLocked": "口令错误次数太多，请 {minutes} 分钟后再试",
         "localOnly": "未设置控制口令，按钮只能在工控机上使用",
         "shareLan": "同一网络的电脑可以打开 {url} 只读查看",
-        "shareLocal": '只有本机能打开此页；在设置文件 [web] 里把 share 改为 "lan"，同一网络的电脑就能只读查看',
+        "shareLocal": "只有本机能打开此页；在“设置”里打开共享，同一网络的电脑就能只读查看",
         "codeSet": "控制口令已设置",
         "codeUnset": "未设置控制口令：其他电脑上的按钮不可用",
         "setCode": "设置控制口令",
@@ -413,7 +427,28 @@ _PAGE = r"""<!doctype html>
     background: color-mix(in srgb, var(--text) 5%, transparent); color: var(--text); outline: none; letter-spacing: 0.08em; }
   .sheet input:focus { border-color: var(--blue); box-shadow: 0 0 0 3px color-mix(in srgb, var(--blue) 25%, transparent); }
   .sheet .buttons { display: flex; justify-content: flex-end; gap: 10px; margin-top: 16px; }
+  .gear { display: inline-flex; align-items: center; gap: 6px; padding: 6px 13px 6px 10px; border-radius: 999px; font-size: 13px; font-weight: 600;
+    color: var(--text); text-decoration: none; background: color-mix(in srgb, var(--text) 7%, transparent); transition: background 0.15s ease; }
+  .gear:hover { background: color-mix(in srgb, var(--text) 11%, transparent); }
+  .gear svg { width: 16px; height: 16px; flex: none; }
+  .gear:focus-visible, .setup a:focus-visible { outline: 3px solid color-mix(in srgb, var(--blue) 55%, transparent); outline-offset: 2px; }
+  .setup { display: flex; align-items: center; gap: 20px; margin-bottom: 18px; padding: 22px 26px;
+    background: linear-gradient(135deg, color-mix(in srgb, var(--blue) 18%, transparent), transparent 65%), var(--card); }
+  .setup-icon { flex: none; width: 54px; height: 54px; border-radius: 15px; display: grid; place-items: center; color: white;
+    background: linear-gradient(180deg, #3d9cff, #0a6cff); box-shadow: 0 6px 16px rgba(10, 108, 255, 0.32); }
+  .setup-icon svg { width: 30px; height: 30px; }
+  .setup-text { flex: 1; min-width: 0; }
+  .setup h2 { margin: 0; font-size: 20px; }
+  .setup p { margin: 4px 0 0; color: var(--muted); font-size: 14px; }
+  .setup a { display: inline-flex; padding: 11px 20px; border-radius: 999px; background: var(--blue); color: white; font-weight: 600;
+    text-decoration: none; white-space: nowrap; }
+  .setup a:hover { filter: brightness(1.08); }
+  .pending { display: flex; align-items: center; gap: 10px; margin-bottom: 18px; padding: 12px 16px; border-radius: 14px; font-size: 14px;
+    background: color-mix(in srgb, var(--orange) 15%, transparent); }
+  .pending i { flex: none; width: 9px; height: 9px; border-radius: 50%; background: var(--orange); }
   @media (max-width: 640px) {
+    .setup { flex-direction: column; align-items: flex-start; }
+    .gear span { display: none; }
     .hero { grid-template-columns: 1fr; justify-items: center; text-align: center; padding: 24px 20px; }
     .chips { justify-content: center; }
     .headline { font-size: 28px; }
@@ -427,8 +462,15 @@ _PAGE = r"""<!doctype html>
   <span class="spacer"></span>
   <span class="viewer" id="viewer" hidden></span>
   <span class="live"><span class="dot" id="dot"></span><span id="liveText"></span></span>
+  <a class="gear" id="settingsLink" href="/settings" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" stroke="currentColor" stroke-width="1" stroke-linejoin="round" fill-rule="evenodd" d="M19.45 9.36L22.06 10.32L22.06 13.68L19.45 14.64L19.13 15.4L20.3 17.92L17.92 20.3L15.4 19.13L14.64 19.45L13.68 22.06L10.32 22.06L9.36 19.45L8.6 19.13L6.08 20.3L3.7 17.92L4.87 15.4L4.55 14.64L1.94 13.68L1.94 10.32L4.55 9.36L4.87 8.6L3.7 6.08L6.08 3.7L8.6 4.87L9.36 4.55L10.32 1.94L13.68 1.94L14.64 4.55L15.4 4.87L17.92 3.7L20.3 6.08L19.13 8.6ZM15.3 12A3.3 3.3 0 1 0 8.7 12A3.3 3.3 0 1 0 15.3 12Z"/></svg><span id="settingsText"></span></a>
 </div></header>
 <main>
+  <div class="pending" id="pendingBanner" role="status" hidden><i></i><span id="pendingText"></span></div>
+  <section class="card setup" id="setupCard" hidden>
+    <div class="setup-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.5A1.5 1.5 0 0 1 5 7h2.5l1.6-2h5.8l1.6 2H19a1.5 1.5 0 0 1 1.5 1.5v9A1.5 1.5 0 0 1 19 19H5a1.5 1.5 0 0 1-1.5-1.5z"/><circle cx="12" cy="12.8" r="3.4"/></svg></div>
+    <div class="setup-text"><h2 id="setupTitle"></h2><p id="setupNote"></p></div>
+    <a id="setupButton" href="/settings" hidden></a>
+  </section>
   <section class="card hero" id="hero">
     <div class="gauge">
       <svg viewBox="0 0 160 160"><circle class="track" cx="80" cy="80" r="68"></circle><circle class="arc" id="arc" cx="80" cy="80" r="68"></circle></svg>
@@ -592,6 +634,17 @@ function render(data) {
   setText("sharingText", viewer.share === "lan"
     ? T.shareLan.replace("{url}", viewer.lanUrl || "http://<IP>:" + location.port + "/") + " · " + (viewer.codeSet ? T.codeSet : T.codeUnset)
     : T.shareLocal);
+  // Settings are changed on this computer only; until a camera is set, the page says where.
+  byId("settingsLink").hidden = !viewer.local;
+  byId("settingsLink").setAttribute("aria-label", T.settingsButton);
+  setText("settingsText", T.settingsButton);
+  byId("setupCard").hidden = !(status && status.reason === "NOT_SET_UP");
+  setText("setupTitle", T.setupTitle);
+  setText("setupNote", viewer.local ? T.setupNote : T.setupRemote);
+  byId("setupButton").hidden = !viewer.local;
+  setText("setupButton", T.setupButton);
+  byId("pendingBanner").hidden = !data.settingsPending;
+  setText("pendingText", T.pendingSettings);
   const parts = [];
   if (night.roofOpened) parts.push(T.openedSince.replace("{time}", night.openedAt ? clockTime(night.openedAt) : "?"));
   else parts.push(T.notOpened);
@@ -976,8 +1029,16 @@ class ControlPanel:
         share: str = "local",
         control_code: str = "",
         lan_url: str = "",
+        ffmpeg: str = "",
+        on_settings_saved: Callable[[], str] | None = None,
+        settings_pending: Callable[[], bool] | None = None,
     ) -> None:
         self._monitor = monitor
+        self._ffmpeg = ffmpeg
+        # Saved settings are applied by restarting the monitor in this process: "now" or "deferred"
+        # (while software reads the safety devices and the roof may be open).
+        self._on_saved = on_settings_saved
+        self._pending = settings_pending or (lambda: False)
         self._language = language if language in _TEXTS else "en"
         self._preview_dir = Path(preview_dir)
         self._config_path = Path(config_path)
@@ -999,6 +1060,7 @@ class ControlPanel:
         # Other computers are not shown where the settings live.
         self._page = page(str(config_path))
         self._remote_page = page("")
+        self._settings_page = settings_page(self._language, __version__)
 
     @staticmethod
     def _send(request: BaseHTTPRequestHandler, status: int, kind: str, body: bytes) -> None:
@@ -1035,6 +1097,7 @@ class ControlPanel:
                 "pushService": push.service if push.enabled else None,
             },
             "lastPush": self._monitor.last_push(),
+            "settingsPending": self._pending(),
         }
 
     def _authorize(self, request: BaseHTTPRequestHandler, client: str) -> tuple[int, dict[str, object]] | None:
@@ -1067,9 +1130,31 @@ class ControlPanel:
         if not local and self._share != "lan":
             self._send(request, 403, "text/plain; charset=utf-8", b"this page is for the observatory computer only")
             return True
+        if local and not names_this_computer(str(request.headers.get("Host") or "")):
+            self._send(request, 403, "text/plain; charset=utf-8", b"open the page as http://127.0.0.1")
+            return True
         if method == "GET":
             if route in ("/", "/index.html", "/setup", "/setup/"):
                 self._send(request, 200, "text/html; charset=utf-8", self._page if local else self._remote_page)
+                return True
+            if route in ("/settings", "/settings/"):
+                if not local:
+                    self._send(
+                        request, 403, "text/plain; charset=utf-8", b"settings are changed on the observatory computer"
+                    )
+                    return True
+                self._send(request, 200, "text/html; charset=utf-8", self._settings_page)
+                return True
+            if route == "/api/settings":
+                if not local:
+                    self._json(request, {"error": "local-only"}, 403)
+                    return True
+                try:
+                    settings = read_settings(self._config_path)
+                except (OSError, ValueError) as error:  # ConfigError and TOMLDecodeError are ValueErrors
+                    self._json(request, {"error": str(error)}, 500)
+                    return True
+                self._json(request, {**settings, "pending": self._pending()})
                 return True
             if route == "/api/status":
                 self._json(request, self._state(client))
@@ -1104,6 +1189,30 @@ class ControlPanel:
             if request.headers.get("X-Sky-Monitor") != "1":
                 self._json(request, {"error": "missing-header"}, 403)
                 return True
+            if route in ("/api/settings", "/api/settings/camera"):
+                if not local:
+                    self._json(request, {"error": "local-only"}, 403)
+                    return True
+                try:
+                    payload = json.loads(body.decode("utf-8") or "{}")
+                    if not isinstance(payload, dict):
+                        raise ValueError("expected an object")
+                except ValueError as error:
+                    self._json(request, {"ok": False, "error": str(error)}, 400)
+                    return True
+                if route == "/api/settings/camera":
+                    root = self._config_path.parent
+                    stored = stored_camera(self._config_path, payload.get("index"))
+                    self._json(request, probe_camera(payload, ffmpeg=self._ffmpeg, root=root, stored=stored))
+                    return True
+                try:
+                    apply_settings(self._config_path, payload)
+                except (OSError, ConfigError) as error:
+                    self._json(request, {"ok": False, "error": str(error)}, 400)
+                    return True
+                applied = self._on_saved() if self._on_saved is not None else "restart"
+                self._json(request, {"ok": True, "applied": applied})
+                return True
             if route == "/api/control-code":
                 if not local:
                     self._json(request, {"error": "local-only"}, 403)
@@ -1126,7 +1235,7 @@ class ControlPanel:
                     self._failures.clear()
                 self._json(request, self._state(client))
                 return True
-            if route in ("/api/roof", "/api/ack", "/api/email/test", "/api/notify/test") and not local:
+            if route in ("/api/roof", "/api/ack", "/api/notify/test") and not local:
                 refusal = self._authorize(request, client)
                 if refusal is not None:
                     self._json(request, refusal[1], refusal[0])
@@ -1151,7 +1260,7 @@ class ControlPanel:
                 try:
                     payload = json.loads(body.decode("utf-8") or "{}")
                     token = str(payload["token"]).strip()
-                    service = str(payload.get("service") or "wxpusher")
+                    service = str(payload.get("service") or self._monitor.push_settings().service)
                 except (ValueError, KeyError, TypeError):
                     self._json(request, {"error": 'expected {"token": "..."}'}, 400)
                     return True
@@ -1174,13 +1283,5 @@ class ControlPanel:
             if route == "/api/notify/test":
                 results = self._monitor.send_test_notices()
                 self._json(request, {"ok": all(error is None for error in results.values()), "results": results})
-                return True
-            if route == "/api/email/test":
-                try:
-                    self._monitor.send_test_email()
-                except EmailError as error:
-                    self._json(request, {"ok": False, "error": str(error)})
-                    return True
-                self._json(request, {"ok": True})
                 return True
         return False
