@@ -1,0 +1,16 @@
+Sky Monitor is released under the MIT licence above.
+
+The program folder also holds ffmpeg.exe, the LGPL build of FFmpeg
+(https://ffmpeg.org) made by BtbN/FFmpeg-Builds
+(https://github.com/BtbN/FFmpeg-Builds). Sky Monitor runs it to read camera
+streams. FFmpeg is licensed under the GNU Lesser General Public License; its
+licence texts are installed next to it in ffmpeg-LICENSE.txt. "ffmpeg.exe
+-version" shows its exact version; its source code is at
+https://ffmpeg.org/download.html.
+
+Sky Monitor 按上面的 MIT 许可证发布。
+
+程序文件夹里还有 ffmpeg.exe：BtbN/FFmpeg-Builds（https://github.com/BtbN/FFmpeg-Builds）
+编译的 FFmpeg（https://ffmpeg.org）LGPL 版本，Sky Monitor 用它读取相机视频流。FFmpeg
+采用 GNU 宽通用公共许可证（LGPL），许可证全文随它安装在 ffmpeg-LICENSE.txt。
+"ffmpeg.exe -version" 显示它的确切版本；源代码见 https://ffmpeg.org/download.html。

@@ -65,18 +65,15 @@ open and whether imaging may run.
   tray program whose icon shows the answer; `sky-monitor` commands (`run`,
   `status`, `doctor`, `analyze`, `calibrate`, `forecast`, `seeing`, `roof`,
   `test-email`, `test-push`), which find the installed settings without
-  `--config`. Runs on Windows, macOS and Linux from source (Python 3.11 or
-  later). Requests that fail through a dead system proxy (left
-  behind by VPN tools) are retried directly.
+  `--config`; they also run from source (Python 3.11 or later). Requests that
+  fail through a dead system proxy (left behind by VPN tools) are retried
+  directly.
 
 ### Validation
 
 - The tests (synthetic skies, recorded forecast answers, fake mail and push
-  services) run on Windows, macOS and Linux for every push; two of them go through
-  a real video codec, and the suite passes in any time zone. Each push also builds
-  the Windows installer on a clean machine, installs it, looks at a synthetic sky
-  through the bundled ffmpeg, runs the monitor with its page, devices and seeing
-  log, and uninstalls it.
+  services) run on Windows for every push; two of them go through a real video
+  codec, and the suite passes in any time zone.
 - One real installation since October 2026, a Windows 11 observatory PC reading a
   2560×1440 HEVC surveillance camera at 2.7 Mb/s: overcast nights read cloudy
   throughout, and on a partly cloudy night it allowed the roof at 19:41 as

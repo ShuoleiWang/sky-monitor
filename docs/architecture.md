@@ -105,9 +105,9 @@ open roof is never closed by a forecast alone.
 
 ## Roadmap to a product
 
-1. **Own repository** (`sky-monitor`, MIT) — done: published on GitHub, with continuous
-   integration on Windows, macOS and Linux, and a Windows installer built, installed and
-   smoke-tested on every change and attached to a draft release for every version tag.
+1. **Own repository** (`sky-monitor`, MIT) — done: published on GitHub, with the tests on
+   Windows for every push and a Windows installer built for every version tag and attached
+   to a draft release.
 2. **Settings on the page** — done: a form over the TOML file for the common settings
    (site, cameras with their sky outline, tolerance, reminders, sharing); the file stays the
    source of truth, and the monitor starts over in place after a change.

@@ -1,0 +1,35 @@
+# A tag v<version> builds the Windows installer and drafts a release with it; publishing is by hand.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - id: python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - shell: powershell
+        run: |
+          & .\scripts\build-windows.ps1 -Python "${{ steps.python.outputs.python-path }}"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          cd build
+          # The tag must name the package's version, which the build put into the file names.
+          test -f "SkyMonitor-Setup-$version.exe"
+          sha256sum "SkyMonitor-Setup-$version.exe" "SkyMonitor-$version-windows-x64.zip" > SHA256SUMS.txt
+          awk -v v="[$version]" '/^## \[/ { if (p) exit; p = index($0, v) } p && !/^## \[/' ../CHANGELOG.md > notes.md
+          gh release create "$GITHUB_REF_NAME" --draft --title "Sky Monitor $version" --notes-file notes.md \
+            "SkyMonitor-Setup-$version.exe" "SkyMonitor-$version-windows-x64.zip" SHA256SUMS.txt

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import base64
 import io
-import shutil
 import subprocess
 import sys
 import threading
@@ -32,6 +31,19 @@ from skymonitor.sources import (
 from skymonitor.stars import detect_stars
 from skymonitor.synthetic import SkyScene, cloud_bank
 from skymonitor_helpers import NIGHT
+
+
+def _has_ffmpeg() -> bool:
+    """Whether the monitor would find an ffmpeg here: on PATH or from ``sky-monitor[ffmpeg]``."""
+
+    try:
+        find_ffmpeg()
+    except SourceError:
+        return False
+    return True
+
+
+needs_ffmpeg = pytest.mark.skipif(not _has_ffmpeg(), reason="needs ffmpeg: on PATH or pip install sky-monitor[ffmpeg]")
 
 # Stands in for ffmpeg: writes binary PGM frames the way ``-c:v pgm -f image2pipe`` does.
 FAKE_FFMPEG = r"""
@@ -208,7 +220,7 @@ def test_pgm_frames_are_read_up_to_the_first_incomplete_one() -> None:
     assert _parse_pgm(b"not a picture") == []
 
 
-@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+@needs_ffmpeg
 def test_stars_survive_a_real_video_codec(tmp_path) -> None:
     scene = SkyScene(shape=(240, 320), stars=150, noise=0.006)
     frames = [
@@ -232,7 +244,7 @@ def test_stars_survive_a_real_video_codec(tmp_path) -> None:
     assert _near(again, truth, 2.5).mean() > 0.95
 
 
-@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+@needs_ffmpeg
 def test_a_codecs_artifacts_on_overcast_are_not_stars(tmp_path) -> None:
     # A glowing, textured, drifting overcast with sensor noise, squeezed hard by a blocky codec.
     scene = SkyScene(noise=0.0)

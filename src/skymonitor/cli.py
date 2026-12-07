@@ -52,13 +52,9 @@ def default_config_path() -> Path:
     local = Path("sky-monitor.toml")
     if local.is_file():
         return local.resolve()
-    if sys.platform == "win32":
-        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "Sky Monitor"
-    elif sys.platform == "darwin":
-        base = Path.home() / "Library" / "Application Support" / "Sky Monitor"
-    else:
-        base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "sky-monitor"
-    return base / "sky-monitor.toml"
+    return (
+        Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "Sky Monitor" / "sky-monitor.toml"
+    )
 
 
 def _tell(text: str) -> None:
