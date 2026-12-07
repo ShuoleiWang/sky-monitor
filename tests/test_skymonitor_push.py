@@ -255,9 +255,10 @@ def test_the_push_token_is_set_on_the_page_without_a_restart(tmp_path) -> None:
     monitor.close()
 
 
-def test_a_camera_without_pictures_for_half_an_hour_is_reported_and_so_is_its_return(tmp_path) -> None:
+@pytest.mark.parametrize("failure", ["NO_FRAMES", "UNREACHABLE", "HTTP_401"])
+def test_a_camera_without_pictures_for_half_an_hour_is_reported_and_so_is_its_return(tmp_path, failure) -> None:
     monitor, clock, camera, mail, pushed = _monitor(tmp_path, '[push]\nenabled = true\ntoken = "SPT_x"\n')
-    camera.failure = "NO_FRAMES"
+    camera.failure = failure
 
     _minutes(monitor, clock, 30)
     time.sleep(0.2)
@@ -270,7 +271,7 @@ def test_a_camera_without_pictures_for_half_an_hour_is_reported_and_so_is_its_re
 
     assert reported_early == []
     assert [subject for subject, _ in pushed.sent] == ["Test site：相机 sky 没有画面", "Test site：相机 sky 恢复了"]
-    assert "30 分钟" in pushed.sent[0][1] and "NO_FRAMES" in pushed.sent[0][1]
+    assert "30 分钟" in pushed.sent[0][1] and failure in pushed.sent[0][1]
     monitor.close()
 
     quiet, clock, camera, _, pushed = _monitor(

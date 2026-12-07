@@ -39,7 +39,8 @@ open and whether imaging may run.
   cloud tolerance, reminders and sharing. They are written into the settings file
   in place, keeping its comments, and applied without restarting; while
   automation reads the safety devices and the roof may be open, they wait until
-  the answer is "closed". The file stays the source of truth.
+  the answer is "closed"; settings that cannot start (a port another program
+  holds) give way to the previous ones. The file stays the source of truth.
 - **Reminders** by WeChat (WxPusher's simple push or Server酱) and mail when the
   roof may open, repeated every 30 minutes until *Read* or *Roof opened* is
   pressed, and when the sky closes again; *Roof opened* ends the night's watching

@@ -117,9 +117,9 @@ class AlpacaServer:
         self._discovery = self._open_discovery(discovery_port) if discovery else None
 
     def serves(self, host: str, port: int, *, discovery: bool, alpaca_remote: bool) -> bool:
-        """Whether this server listens as one built with these arguments would."""
+        """Whether this server listens, as one built with these arguments would."""
 
-        return self._binding == (host, port, discovery, alpaca_remote)
+        return not self._stop.is_set() and self._binding == (host, port, discovery, alpaca_remote)
 
     def attach(self, devices: Sequence[SafetyDevice], *, location: str, panel: ControlPanel | None) -> None:
         """Answer for a new monitor from now on; what clients connected to stays connected."""

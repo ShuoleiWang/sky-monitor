@@ -339,7 +339,8 @@ def test_saved_settings_are_applied_without_a_restart(tmp_path) -> None:
     assert status["reason"] == "STOPPED" and status["safe"] is False
 
 
-def test_a_start_over_keeps_the_server_and_its_connected_clients(tmp_path) -> None:
+def test_a_start_over_keeps_the_server_and_its_connected_clients(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("skymonitor.cli.PORT_WAIT_SECONDS", 3.0)
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
@@ -362,3 +363,18 @@ def test_a_start_over_keeps_the_server_and_its_connected_clients(tmp_path) -> No
             answer = json.loads(client.getresponse().read())["Value"]
             assert answer is True if value is True else answer.startswith(value)
         client.close()
+
+        # Settings that cannot start (a port another program holds) give way to the previous ones.
+        with socket.socket() as busy:
+            busy.bind(("127.0.0.1", 0))
+            busy.listen()
+            text = tomledit.set_value(path.read_text(encoding="utf-8"), "alpaca", "port", busy.getsockname()[1])
+            path.write_text(text, encoding="utf-8")
+            before = watch.monitor
+            assert watch.request_reload() == "now"
+            _until(lambda: watch.monitor is not before and not watch.pending())
+        assert watch.config.alpaca.port == port
+        again = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        again.request("GET", "/api/v1/safetymonitor/0/connected")
+        assert json.loads(again.getresponse().read())["Value"] is True
+        again.close()

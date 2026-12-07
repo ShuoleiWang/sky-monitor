@@ -184,7 +184,8 @@ def twilight_factor(sun_altitude_deg: float | None) -> float:
     """Share of the dark-sky stars that twilight leaves visible.
 
     Measured on four clear evenings with a 2560x1440 surveillance camera (Oct 2026): the count
-    levels off at -15 degrees and is 80 % of it at -14, 63 % at -13, 43 % at -12 and 20 % at -11.
+    levels off at -15 degrees and was 80 % of it at -14, 63 % at -13, 43 % at -12 and 20 % at -11;
+    the curve fitted to them gives 87, 69, 42 and 19 %.
     """
 
     if sun_altitude_deg is None:

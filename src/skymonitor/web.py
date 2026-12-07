@@ -584,7 +584,7 @@ function render(data) {
   const arc = byId("arc");
   arc.style.strokeDasharray = CIRCUMFERENCE;
   arc.style.strokeDashoffset = CIRCUMFERENCE * (1 - (coverage === null ? 0 : coverage));
-  arc.style.stroke = coverage === null ? "var(--gray)" : (coverage >= (status.openCoverage || 0.7) ? "var(--green)" : (coverage >= 0.4 ? "var(--orange)" : "var(--red)"));
+  arc.style.stroke = coverage === null ? "var(--gray)" : (coverage >= (status.openCoverage || 0.7) ? "var(--green)" : (coverage >= (status.holdCoverage ?? 0.4) ? "var(--orange)" : "var(--red)"));
   setText("pct", coverage === null ? "–" : Math.round(coverage * 100));
   // The gauge shows the worse of where stars are and how many of a clear night's stars show.
   const depths = ((status && status.cameras) || []).map((c) => c.transparency).filter((v) => v !== null && v !== undefined);

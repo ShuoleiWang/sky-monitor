@@ -123,7 +123,8 @@ def sky_quality(
 
 # A camera that has delivered nothing usable for this long while it is dark is reported, and so is its return.
 CAMERA_LOST_SECONDS = 1800.0
-# Camera reasons that mean no usable picture arrived (sources' error codes, and a fault in the analysis).
+# Camera reasons that mean no usable picture arrived (sources' error codes, HTTP_<status> too, and a fault
+# in the analysis).
 CAMERA_DOWN = frozenset(
     {
         "BAD_URL",
@@ -135,6 +136,7 @@ CAMERA_DOWN = frozenset(
         "STALE",
         "TIMEOUT",
         "TOO_LARGE",
+        "UNREACHABLE",
         "UNREADABLE",
         "ANALYSIS_ERROR",
     }
@@ -696,6 +698,7 @@ class Monitor:
             "heldCoverage": None if decision.held_coverage is None else round(decision.held_coverage, 3),
             "openAfterSeconds": round(params.open_after_seconds),
             "openCoverage": params.open_coverage,
+            "holdCoverage": params.hold_coverage,
             "sunGateDeg": params.sun_max_altitude_deg,
             "sun": None,
             "moon": None,
@@ -932,7 +935,7 @@ class Monitor:
             assessment = None if assessments is None else assessments[index]
             if assessment is None:
                 camera.down_since = None
-            elif assessment.reason in CAMERA_DOWN:
+            elif assessment.reason in CAMERA_DOWN or assessment.reason.startswith("HTTP_"):
                 camera.down_since = camera.down_since or now
                 if not camera.down_reported and (now - camera.down_since).total_seconds() >= CAMERA_LOST_SECONDS:
                     camera.down_reported = True

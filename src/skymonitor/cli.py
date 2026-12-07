@@ -750,6 +750,13 @@ class _Watch:
         self.monitor, self.server = started
         return True
 
+    def _start_over(self, config: Config | None) -> bool:
+        try:
+            return config is not None and self.start(config)
+        except Exception:  # whatever these settings break, the previous ones may still run
+            logging.exception("starting with these settings failed")
+            return False
+
     def _may_apply(self) -> bool:
         """Not while software reads the safety devices and the roof may be open: starting over reads unsafe."""
 
@@ -785,14 +792,17 @@ class _Watch:
             logging.info("applying the saved settings")
             with self._lock:
                 target = self._requested
-            config = self.config
+            config = previous = self.config
             # The server goes on answering (unsafe meanwhile); only the monitor starts over.
             self.monitor.close()
             try:
                 config = load_config(self.path)
             except ConfigError as error:
                 logging.error("the saved settings cannot be used (%s); the previous ones stay", error)
-            started = config is not None and self.start(config)
+            started = self._start_over(config)
+            if not started and config is not previous:
+                logging.error("the saved settings could not be started; the previous ones run again")
+                started = self._start_over(previous)
             with self._lock:
                 self._applied = target
             if not started:
